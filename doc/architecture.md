@@ -152,6 +152,7 @@ by image files, so they persist across runs.
 | 2026-12-07 | DDRSS modeled so SPL DDR init and training complete successfully | Skip DDR init via special SPL | Keeps SPL unmodified (delegated) |
 | 2026-12-07 | Register data hand-written from the TRM, each model citing its TRM section | Generate from TI CSL headers | Simplest; revisit if register count makes this error-prone (delegated) |
 | 2026-12-07 | CI on GitHub Actions | Other CI | Easy to change (delegated) |
+| 2026-12-07 | CI checks the repo out with plain `git` (`git init --object-format=sha256`, shallow fetch of `$GITHUB_SHA`, token passed per command) instead of `actions/checkout` | `actions/checkout` | `actions/checkout` initialises a SHA-1 repository and can't fetch this SHA-256 one (delegated) |
 | 2026-12-07 | QEMU pinned by `qemu.lock` (URL, tag, commit); `make fetch-qemu` clones it into git-ignored `qemu/` and stops if the tag doesn't resolve to the pinned commit. Replaces the submodule; the rest of that decision stands | Convert this repo to SHA-1 and keep the submodule | Superseded 2026-12-07 (M2) by `sources.lock` below; the pinning rule is unchanged |
 | 2026-12-07 | Pin QEMU v11.1.4 and mainline Linux v7.3.8 / BusyBox 1.37.0 for the test guest | Newer release candidates | Latest stable releases at M1 (delegated) |
 | 2026-12-07 | Glue = 6-line QEMU patch entering `hw/external/` + generated include files and symlinks | Meson option listing external trees | No change to QEMU's option plumbing; downstream repos stack trees by listing them (delegated) |
