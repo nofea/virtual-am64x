@@ -25,9 +25,9 @@ All project docs live in `doc/` (one set for the whole project). Recorded decisi
 ## Status
 
 - M0 docs, M1 skeleton: done.
-- M2 storage + U-Boot: implemented (MMCSD0/1 with our own SDHCI model, eMMC boot partitions,
-  U-Boot proper as BL33, `device-type`, SD test image; AC-3/AC-6 tests). Marked done in the
-  roadmap only once CI passes. Interrupt routers, timers, watchdog, GPIO, I2C moved to M5.
+- M2 storage + U-Boot: done (MMCSD0/1 with our own SDHCI model, eMMC boot partitions,
+  U-Boot proper as BL33, `device-type`, SD test image; AC-3/AC-6 pass in CI). Interrupt routers,
+  timers, watchdog, GPIO, I2C moved to M5.
 - Next: M3 (TF-A + OP-TEE + A53 SPL from `tispl.bin`, GTC model, TI-SCI processor control).
 
 ## Commands
