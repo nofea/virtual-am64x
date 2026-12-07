@@ -4,6 +4,7 @@
 config TI_AM64X
     bool
     select ARM_GIC
+    select SD
     select SERIAL
     select UNIMP
 

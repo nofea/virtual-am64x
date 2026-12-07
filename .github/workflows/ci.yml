@@ -22,7 +22,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build/guest/src/*.tar.*
-          key: guest-src-${{ hashFiles('scripts/build-guest.sh') }}
+          key: guest-src-${{ hashFiles('sources.lock') }}
 
       - name: Build container
         run: make container

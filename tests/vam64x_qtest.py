@@ -124,6 +124,39 @@ class Qtest:
         """
         self.command(f"writel 0x{address:x} 0x{value:x}")
 
+    def readw(self, address):
+        """Read a 16-bit value from guest-physical memory.
+
+        @param address Guest-physical address.
+        @return The value.
+        """
+        return int(self.command(f"readw 0x{address:x}")[0], 16)
+
+    def writew(self, address, value):
+        """Write a 16-bit value to guest-physical memory.
+
+        @param address Guest-physical address.
+        @param value Value to write.
+        """
+        self.command(f"writew 0x{address:x} 0x{value:x}")
+
+    def read_bytes(self, address, length):
+        """Read a block of guest-physical memory.
+
+        @param address Guest-physical address.
+        @param length Number of bytes.
+        @return The bytes.
+        """
+        return bytes.fromhex(self.command(f"read 0x{address:x} {length}")[0][2:])
+
+    def write_bytes(self, address, data):
+        """Write a block of guest-physical memory.
+
+        @param address Guest-physical address.
+        @param data Bytes to write.
+        """
+        self.command(f"write 0x{address:x} {len(data)} 0x{data.hex()}")
+
     def readb(self, address):
         """Read an 8-bit value from guest-physical memory.
 
@@ -139,6 +172,13 @@ class Qtest:
         @param value Value to write.
         """
         self.command(f"writeb 0x{address:x} 0x{value:x}")
+
+    def clock_step(self, nanoseconds):
+        """Advance virtual time, running the timers that fall due.
+
+        @param nanoseconds Time to advance.
+        """
+        self.command(f"clock_step {nanoseconds}")
 
     def intercept_irq_inputs(self, qom_path):
         """Report the input lines of a device (for example the GIC) to the test.

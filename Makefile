@@ -2,9 +2,9 @@
 #
 # Verbs:
 #   make container  build the build/test container image
-#   make fetch-qemu check out the QEMU commit pinned in qemu.lock (output: qemu/)
+#   make fetch-qemu check out the QEMU commit pinned in sources.lock (output: qemu/)
 #   make build      build QEMU with the AM64x models     (output: build/qemu)
-#   make guest      build the test guest kernel/initramfs (output: build/guest)
+#   make guest      build the test guest: kernel, initramfs, U-Boot, SD image (output: build/guest)
 #   make test       run the qtest and boot tests
 #   make check      build + guest + test
 #   make shell      open a shell in the container
@@ -30,7 +30,7 @@ PODMAN_RUN := podman run --rm -i $(PODMAN_TTY) --userns=keep-id -e IN_CONTAINER=
 ifeq ($(IN_CONTAINER),1)
 
 fetch-qemu:
-	scripts/fetch-qemu.sh qemu.lock $(QEMU_SRC)
+	scripts/fetch-git.sh sources.lock QEMU $(QEMU_SRC)
 
 glue: fetch-qemu
 	@for patch in $(GLUE); do \

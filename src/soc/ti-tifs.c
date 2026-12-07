@@ -32,6 +32,8 @@
 #define MSG_QUERY_FW_CAPS 0x0022
 #define MSG_SET_CLOCK_STATE 0x0100
 #define MSG_GET_CLOCK_STATE 0x0101
+#define MSG_SET_CLOCK_PARENT 0x0102
+#define MSG_GET_CLOCK_PARENT 0x0103
 #define MSG_GET_NUM_CLOCK_PARENTS 0x0104
 #define MSG_SET_CLOCK_FREQ 0x010c
 #define MSG_QUERY_CLOCK_FREQ 0x010d
@@ -49,6 +51,18 @@
 
 /* A clock index of 255 means the real index is in the 32-bit field that follows. */
 #define CLOCK_ID_EXTENDED 255
+
+/*
+ * Security manager SYS_STATUS: device type in bits 3:0, sub-type in bits 11:8 (U-Boot
+ * arch/arm/mach-k3/include/mach/hardware.h, the reference client).
+ */
+#define SYS_STATUS_DEV_TYPE_GP 0x3
+#define SYS_STATUS_DEV_TYPE_HS 0xa
+#define SYS_STATUS_SUB_TYPE_SHIFT 8
+#define SYS_STATUS_SUB_TYPE_FS 0xa
+
+/* Device type when the "device-type" property isn't set: the reference board's silicon. */
+#define DEFAULT_DEVICE_TYPE "hs-fs"
 
 #define FIRMWARE_DESCRIPTION "virtual-am64x TIFS model"
 #define FIRMWARE_REVISION 1
@@ -78,6 +92,18 @@ typedef struct RequestType
     const char *name;         /**< Name for logs. */
     RequestHandler handle;    /**< Handler. */
 } RequestType;
+
+/** A device type the model can report. */
+typedef struct DeviceType
+{
+    const char *name;      /**< Value of the "device-type" property. */
+    uint32_t sys_status;   /**< SYS_STATUS value reported for it. */
+} DeviceType;
+
+static const DeviceType device_types[] = {
+    { "hs-fs", SYS_STATUS_DEV_TYPE_HS | (SYS_STATUS_SUB_TYPE_FS << SYS_STATUS_SUB_TYPE_SHIFT) },
+    { "gp", SYS_STATUS_DEV_TYPE_GP },
+};
 
 /**
  * @brief Appends a byte to a reply.
@@ -286,21 +312,68 @@ static void handle_get_clock_state(TiTifsState *s, const uint8_t *req, Reply *re
 }
 
 /**
- * @brief TI_SCI_MSG_GET_NUM_CLOCK_PARENTS: known clocks have a single fixed parent.
+ * @brief TI_SCI_MSG_GET_NUM_CLOCK_PARENTS: u32 dev @8, u8 clk @12, u32 clk @13.
+ *
+ * A clock that isn't muxed reports its single fixed parent.
  * @param s TIFS model.
  * @param req Request bytes.
  * @param reply Response.
  */
 static void handle_get_num_clock_parents(TiTifsState *s, const uint8_t *req, Reply *reply)
 {
-    if (find_clock(s, ldl_le_p(&req[8]), clock_id_at(req, 12, 13)) == NULL)
+    TiTifsClock *clock = find_clock(s, ldl_le_p(&req[8]), clock_id_at(req, 12, 13));
+
+    if (clock == NULL)
     {
         reply->ack = false;
         return;
     }
 
-    put_u8(reply, 1);
-    put_u32(reply, 1);
+    uint8_t num_parents = MAX(clock->num_parents, 1);
+
+    put_u8(reply, num_parents);
+    put_u32(reply, num_parents);
+}
+
+/**
+ * @brief TI_SCI_MSG_GET_CLOCK_PARENT: u32 dev @8, u8 clk @12, u32 clk @13 (muxed clocks only).
+ * @param s TIFS model.
+ * @param req Request bytes.
+ * @param reply Response.
+ */
+static void handle_get_clock_parent(TiTifsState *s, const uint8_t *req, Reply *reply)
+{
+    TiTifsClock *clock = find_clock(s, ldl_le_p(&req[8]), clock_id_at(req, 12, 13));
+
+    if (clock == NULL || clock->num_parents == 0)
+    {
+        reply->ack = false;
+        return;
+    }
+
+    put_u8(reply, MIN(clock->parent, CLOCK_ID_EXTENDED));
+    put_u32(reply, clock->parent);
+}
+
+/**
+ * @brief TI_SCI_MSG_SET_CLOCK_PARENT: u32 dev @8, u8 clk @12, u8 parent @13, u32 clk @14,
+ *        u32 parent @18. Only one of the clock's own parent options is accepted.
+ * @param s TIFS model.
+ * @param req Request bytes.
+ * @param reply Response.
+ */
+static void handle_set_clock_parent(TiTifsState *s, const uint8_t *req, Reply *reply)
+{
+    TiTifsClock *clock = find_clock(s, ldl_le_p(&req[8]), clock_id_at(req, 12, 14));
+    uint32_t parent = clock_id_at(req, 13, 18);
+
+    if (clock == NULL || parent <= clock->clk_id || parent > clock->clk_id + clock->num_parents)
+    {
+        reply->ack = false;
+        return;
+    }
+
+    clock->parent = parent;
 }
 
 /**
@@ -366,6 +439,8 @@ static const RequestType request_types[] = {
     { MSG_QUERY_FW_CAPS, "QUERY_FW_CAPS", handle_query_fw_caps },
     { MSG_SET_CLOCK_STATE, "SET_CLOCK_STATE", handle_set_clock_state },
     { MSG_GET_CLOCK_STATE, "GET_CLOCK_STATE", handle_get_clock_state },
+    { MSG_SET_CLOCK_PARENT, "SET_CLOCK_PARENT", handle_set_clock_parent },
+    { MSG_GET_CLOCK_PARENT, "GET_CLOCK_PARENT", handle_get_clock_parent },
     { MSG_GET_NUM_CLOCK_PARENTS, "GET_NUM_CLOCK_PARENTS", handle_get_num_clock_parents },
     { MSG_SET_CLOCK_FREQ, "SET_CLOCK_FREQ", handle_set_clock_freq },
     { MSG_QUERY_CLOCK_FREQ, "QUERY_CLOCK_FREQ", handle_query_clock_freq },
@@ -472,6 +547,60 @@ static void ti_tifs_receive(void *opaque, unsigned thread, const uint8_t *req)
     }
 }
 
+/**
+ * @brief Reads SYS_STATUS.
+ * @param opaque TIFS model.
+ * @param offset Byte offset (always 0).
+ * @param size Access size in bytes.
+ * @return The device type and sub-type.
+ */
+static uint64_t sys_status_read(void *opaque, hwaddr offset, unsigned size)
+{
+    TiTifsState *s = opaque;
+
+    return s->sys_status;
+}
+
+/**
+ * @brief Ignores writes to the read-only SYS_STATUS and logs them.
+ * @param opaque TIFS model.
+ * @param offset Byte offset (always 0).
+ * @param value Value written.
+ * @param size Access size in bytes.
+ */
+static void sys_status_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
+{
+    qemu_log_mask(LOG_GUEST_ERROR, "%s: write 0x%" PRIx64 " to read-only SYS_STATUS\n",
+                  TYPE_TI_TIFS, value);
+}
+
+static const MemoryRegionOps sys_status_ops = {
+    .read = sys_status_read,
+    .write = sys_status_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+/**
+ * @brief Finds the SYS_STATUS value of a device type.
+ * @param name Device type name.
+ * @param sys_status Output: SYS_STATUS value.
+ * @return true if the name is a known device type.
+ */
+static bool find_device_type(const char *name, uint32_t *sys_status)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(device_types); i++)
+    {
+        if (strcmp(device_types[i].name, name) == 0)
+        {
+            *sys_status = device_types[i].sys_status;
+            return true;
+        }
+    }
+
+    return false;
+}
+
 void ti_tifs_configure(TiTifsState *tifs, const TiTifsHost *hosts, size_t num_hosts,
                        const TiTifsClock *clocks, size_t num_clocks)
 {
@@ -482,7 +611,8 @@ void ti_tifs_configure(TiTifsState *tifs, const TiTifsHost *hosts, size_t num_ho
 }
 
 /**
- * @brief Connects to the secure proxy and assigns host threads.
+ * @brief Checks the device type, connects to the secure proxy, assigns host threads and
+ *        creates the SYS_STATUS register.
  * @param dev TIFS model.
  * @param errp Error output.
  */
@@ -495,6 +625,22 @@ static void ti_tifs_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "%s: 'sproxy' link not set", TYPE_TI_TIFS);
         return;
     }
+
+    if (s->device_type == NULL)
+    {
+        s->device_type = g_strdup(DEFAULT_DEVICE_TYPE);
+    }
+
+    if (!find_device_type(s->device_type, &s->sys_status))
+    {
+        error_setg(errp, "%s: device-type '%s' isn't supported (use 'hs-fs' or 'gp')",
+                   TYPE_TI_TIFS, s->device_type);
+        return;
+    }
+
+    memory_region_init_io(&s->sys_status_mmio, OBJECT(dev), &sys_status_ops, s,
+                          "tifs.sys-status", TI_TIFS_SYS_STATUS_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->sys_status_mmio);
 
     s->clocks = g_new(TiTifsClock, s->num_clocks);
     ti_k3_sproxy_set_handler(s->sproxy, ti_tifs_receive, s);
@@ -518,7 +664,7 @@ static void ti_tifs_unrealize(DeviceState *dev)
 }
 
 /**
- * @brief Returns all devices to auto-off and all clocks to their defaults.
+ * @brief Returns all devices to auto-off and all clocks to their defaults (muxes on their first parent).
  * @param obj TIFS model.
  * @param type Reset type.
  */
@@ -528,10 +674,21 @@ static void ti_tifs_reset_hold(Object *obj, ResetType type)
 
     memset(s->device_state, 0, sizeof(s->device_state));
     memcpy(s->clocks, s->clock_defaults, s->num_clocks * sizeof(*s->clocks));
+
+    for (size_t i = 0; i < s->num_clocks; i++)
+    {
+        TiTifsClock *clock = &s->clocks[i];
+
+        if (clock->num_parents > 0 && clock->parent == 0)
+        {
+            clock->parent = clock->clk_id + 1;
+        }
+    }
 }
 
 static const Property ti_tifs_properties[] = {
     DEFINE_PROP_LINK("sproxy", TiTifsState, sproxy, TYPE_TI_K3_SPROXY, TiK3SproxyState *),
+    DEFINE_PROP_STRING("device-type", TiTifsState, device_type),
 };
 
 /**

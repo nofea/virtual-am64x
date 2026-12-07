@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: MIT
+# BusyBox init: run the startup script, then a login prompt on the console (MAIN UART0).
+::sysinit:/etc/init.d/rcS
+ttyS2::respawn:/sbin/getty -L 115200 ttyS2 vt100
+::shutdown:/bin/umount -a -r

@@ -21,6 +21,7 @@
 #include "target/arm/cpu.h"
 #include "target/arm/cpu-qom.h"
 #include "vam64x/ti-am64x.h"
+#include "ti-k3-mmcsd.h"
 #include "ti-k3-sproxy.h"
 #include "ti-k3-uart.h"
 #include "ti-tifs.h"
@@ -29,9 +30,14 @@
 #define GICD_BASE 0x01800000ULL
 #define GICR_BASE 0x01840000ULL
 #define MAIN_UART0_BASE 0x02800000ULL
+#define MMCSD0_HOST_BASE 0x0fa10000ULL
+#define MMCSD0_SS_BASE 0x0fa18000ULL
+#define MMCSD1_HOST_BASE 0x0fa00000ULL
+#define MMCSD1_SS_BASE 0x0fa08000ULL
 #define SPROXY_TARGET_DATA_BASE 0x4d000000ULL
 #define SPROXY_RT_BASE 0x4a600000ULL
 #define SPROXY_SCFG_BASE 0x4a400000ULL
+#define SEC_MGR_SYS_STATUS_BASE 0x44234100ULL
 #define OC_SRAM_BASE 0x70000000ULL
 #define OC_SRAM_SIZE (2 * MiB)
 
@@ -42,6 +48,8 @@
 #define GIC_NUM_SPIS 256
 #define SPI_SPROXY_HOST12_RX 34
 #define SPI_MAIN_UART0 178
+#define SPI_MMCSD0 133
+#define SPI_MMCSD1 134
 
 /* Generic timer frequency: GTC clock used by K3 firmware (TF-A SYS_COUNTER_FREQ_IN_TICKS). */
 #define GTC_FREQ_HZ 200000000
@@ -57,6 +65,15 @@
 
 /* TI-SCI device IDs (AM64x TI-SCI device list). */
 #define TISCI_DEV_MAIN_UART0 146
+#define TISCI_DEV_MMCSD0 57
+#define TISCI_DEV_MMCSD1 58
+
+/*
+ * Clock rates aren't listed by TI-SCI; these are the AM64x TRM defaults assumed by the
+ * model (doc/architecture.md, Assumptions): VBUS 250 MHz, XIN 200 MHz.
+ */
+#define MMCSD_VBUS_HZ 250000000
+#define MMCSD_XIN_HZ 200000000
 
 /** One block of the memory map. */
 typedef struct TiAm64xBlock
@@ -78,8 +95,34 @@ static const TiTifsHost tifs_hosts[] = {
     },
 };
 
+/*
+ * Clock IDs from the TI-SCI AM64x clock list; muxed clocks' parent options follow their ID.
+ * Only the default parent of each mux is listed: its rate is the mux's rate. The other
+ * parent's rate isn't known, so requests for it are NAKed and logged.
+ */
 static const TiTifsClock tifs_clocks[] = {
     { .dev_id = TISCI_DEV_MAIN_UART0, .clk_id = 0, .freq_hz = 48000000 },
+    { .dev_id = TISCI_DEV_MMCSD0, .clk_id = 0, .freq_hz = MMCSD_VBUS_HZ },
+    { .dev_id = TISCI_DEV_MMCSD0, .clk_id = 1, .freq_hz = MMCSD_XIN_HZ, .num_parents = 2 },
+    { .dev_id = TISCI_DEV_MMCSD0, .clk_id = 2, .freq_hz = MMCSD_XIN_HZ },
+    { .dev_id = TISCI_DEV_MMCSD1, .clk_id = 3, .freq_hz = MMCSD_VBUS_HZ },
+    { .dev_id = TISCI_DEV_MMCSD1, .clk_id = 4, .freq_hz = MMCSD_XIN_HZ, .num_parents = 2 },
+    { .dev_id = TISCI_DEV_MMCSD1, .clk_id = 5, .freq_hz = MMCSD_XIN_HZ },
+};
+
+/** Placement of one MMCSD instance. */
+typedef struct MmcsdInstance
+{
+    hwaddr host_base;
+    hwaddr ss_base;
+    int spi;
+    bool bus_8bit;
+} MmcsdInstance;
+
+/* MMCSD0 is the 8-bit eMMC host, MMCSD1 the 4-bit SD host. */
+static const MmcsdInstance mmcsd_instances[TI_AM64X_NUM_MMCSD] = {
+    { MMCSD0_HOST_BASE, MMCSD0_SS_BASE, SPI_MMCSD0, true },
+    { MMCSD1_HOST_BASE, MMCSD1_SS_BASE, SPI_MMCSD1, false },
 };
 
 /** AM64x SoC state. */
@@ -92,6 +135,7 @@ struct TiAm64xState
     TiK3SproxyState sproxy;
     TiTifsState tifs;
     TiK3UartState main_uart0;
+    TiK3MmcsdState mmcsd[TI_AM64X_NUM_MMCSD];
     MemoryRegion oc_sram;
 
     MemoryRegion *ddr;   /**< Link: DDR provided by the board. */
@@ -100,6 +144,12 @@ struct TiAm64xState
 ARMCPU *ti_am64x_boot_cpu(TiAm64xState *soc)
 {
     return &soc->a53[0];
+}
+
+BusState *ti_am64x_mmc_bus(TiAm64xState *soc, unsigned index)
+{
+    assert(index < TI_AM64X_NUM_MMCSD);
+    return qdev_get_child_bus(DEVICE(&soc->mmcsd[index]), "sd-bus");
 }
 
 /**
@@ -261,7 +311,14 @@ static bool realize_system_firmware(TiAm64xState *s, Error **errp)
     ti_tifs_configure(&s->tifs, tifs_hosts, ARRAY_SIZE(tifs_hosts), tifs_clocks,
                       ARRAY_SIZE(tifs_clocks));
     object_property_set_link(OBJECT(&s->tifs), "sproxy", OBJECT(&s->sproxy), &error_abort);
-    return sysbus_realize(SYS_BUS_DEVICE(&s->tifs), errp);
+
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->tifs), errp))
+    {
+        return false;
+    }
+
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->tifs), 0, SEC_MGR_SYS_STATUS_BASE);
+    return true;
 }
 
 /**
@@ -281,6 +338,24 @@ static bool realize_peripherals(TiAm64xState *s, Error **errp)
 
     sysbus_mmio_map(uart0, 0, MAIN_UART0_BASE);
     sysbus_connect_irq(uart0, 0, gic_spi(s, SPI_MAIN_UART0));
+
+    for (int i = 0; i < TI_AM64X_NUM_MMCSD; i++)
+    {
+        const MmcsdInstance *instance = &mmcsd_instances[i];
+        SysBusDevice *mmcsd = SYS_BUS_DEVICE(&s->mmcsd[i]);
+
+        qdev_prop_set_bit(DEVICE(mmcsd), "bus-8bit", instance->bus_8bit);
+
+        if (!sysbus_realize(mmcsd, errp))
+        {
+            return false;
+        }
+
+        sysbus_mmio_map(mmcsd, TI_K3_MMCSD_HOST, instance->host_base);
+        sysbus_mmio_map(mmcsd, TI_K3_MMCSD_SS, instance->ss_base);
+        sysbus_connect_irq(mmcsd, 0, gic_spi(s, instance->spi));
+    }
+
     return true;
 }
 
@@ -353,7 +428,15 @@ static void ti_am64x_init(Object *obj)
     object_initialize_child(obj, "tifs", &s->tifs, TYPE_TI_TIFS);
     object_initialize_child(obj, "main-uart0", &s->main_uart0, TYPE_TI_K3_UART);
 
+    for (int i = 0; i < TI_AM64X_NUM_MMCSD; i++)
+    {
+        g_autofree char *name = g_strdup_printf("mmcsd%d", i);
+
+        object_initialize_child(obj, name, &s->mmcsd[i], TYPE_TI_K3_MMCSD);
+    }
+
     object_property_add_alias(obj, "main-uart0-chardev", OBJECT(&s->main_uart0), "chardev");
+    object_property_add_alias(obj, "device-type", OBJECT(&s->tifs), "device-type");
 }
 
 static const Property ti_am64x_properties[] = {

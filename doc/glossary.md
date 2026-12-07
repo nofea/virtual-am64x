@@ -21,6 +21,14 @@ Last updated: 2026-12-07
 | MCAN | Bosch M_CAN controller with CAN FD |
 | OSPI | Octal SPI controller (Cadence), used for NOR boot flash |
 | MMCSD | SD/eMMC host controller (SDHCI compatible) |
+| SDHCI | SD Host Controller Interface: the standard register set of SD/eMMC hosts that the MMCSD implements |
+| ADMA2 | SDHCI's DMA engine that follows a table of descriptors (address, length, attributes) in memory |
+| Auto-CMD12 / Auto-CMD23 | SDHCI features where the host itself sends STOP_TRANSMISSION after, or SET_BLOCK_COUNT before, a multi-block transfer |
+| CQHCI | Command Queueing Host Controller Interface, the eMMC command queue engine next to the SDHCI registers (not modeled) |
+| eMMC boot partitions | Two small hardware partitions (boot0, boot1) of an eMMC, separate from the user area; the ROM can boot from them |
+| BL33 | The non-secure payload TF-A starts after itself, normally U-Boot proper |
+| extlinux | Boot menu format (`extlinux/extlinux.conf`) that U-Boot's bootflow finds on a partition |
+| PARTUUID | Identifier of a disk partition (for MBR: disk ID plus partition number), used to name the root filesystem independently of the device |
 | GTC | Global Time Counter feeding the Arm generic timer |
 | BCDMA / PKTDMA | Block-copy and packet DMA engines of K3 |
 | PSI-L | Packet Streaming Interface Link connecting peripherals to DMA |

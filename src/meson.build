@@ -6,6 +6,7 @@ vam64x_dep = declare_dependency(include_directories: include_directories('includ
 
 arm_common_ss.add(when: 'CONFIG_TI_AM64X', if_true: [vam64x_dep, files(
   'soc/ti-am64x.c',
+  'soc/ti-k3-mmcsd.c',
   'soc/ti-k3-sproxy.c',
   'soc/ti-k3-uart.c',
   'soc/ti-tifs.c',
