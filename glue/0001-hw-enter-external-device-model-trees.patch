@@ -1,0 +1,22 @@
+diff --git a/hw/Kconfig b/hw/Kconfig
+index c92ca2b1..25e31ccf 100644
+--- a/hw/Kconfig
++++ b/hw/Kconfig
+@@ -90,3 +90,6 @@ config XLNX_ZYNQMP
+     select PTIMER
+     select XLNX_BBRAM
+     select XLNX_EFUSE_ZYNQMP
++
++# External device-model trees (see virtual-am64x glue).
++source external/Kconfig
+diff --git a/hw/meson.build b/hw/meson.build
+index 7fa81db4..8fc385ba 100644
+--- a/hw/meson.build
++++ b/hw/meson.build
+@@ -71,3 +71,6 @@ subdir('vmapple')
+ subdir('watchdog')
+ subdir('xen')
+ subdir('fsi')
++
++# External device-model trees (see virtual-am64x glue).
++subdir('external')

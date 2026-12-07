@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Pinned QEMU source used by the build (doc/spec.md, reference software).
+# Read by scripts/fetch-qemu.sh. Bump all three values together.
+QEMU_URL=https://gitlab.com/qemu-project/qemu.git
+QEMU_TAG=v11.1.4
+QEMU_COMMIT=d82d183997549b1c62836a19621dad1cb48fbaf5

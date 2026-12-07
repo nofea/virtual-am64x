@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+# Build and test environment for virtual-am64x: builds QEMU with the AM64x
+# models, cross-builds the test guest, and runs the tests.
+
+FROM docker.io/library/debian:trixie-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bc bison bzip2 ca-certificates cpio curl device-tree-compiler file flex \
+        gcc g++ gcc-aarch64-linux-gnu libc6-dev-arm64-cross git gzip kmod \
+        libelf-dev libfdt-dev libglib2.0-dev libpixman-1-dev libslirp-dev libssl-dev \
+        make ninja-build pkg-config python3 python3-pytest python3-venv python3-tomli \
+        rsync xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /work

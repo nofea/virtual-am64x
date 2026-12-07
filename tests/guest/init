@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Init of the am64x-bare test guest: mounts the kernel filesystems and opens a shell.
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+echo "vam64x-guest: ready"
+exec setsid cttyhack sh

@@ -7,10 +7,10 @@ in CI. Acceptance criteria (AC-n) refer to [spec.md](spec.md) §6.
 
 | Milestone | Content | Exit criteria |
 | --- | --- | --- |
-| **M0 Docs** | spec, architecture, roadmap, glossary | Docs approved |
-| **M1 Skeleton** | QEMU submodule pinned, glue patch, Makefile, CI, `SECURITY.md`, SPDX headers; `ti-am64x` SoC with full memory map of logging stubs; 2× A53 + GICv3; GTC; MAIN UART0; DDR; MSRAM; minimal TI-SCI model (secure proxy, version, device/clock get/set) so stock K3 drivers probe; `am64x-bare` machine + minimal DT | AC-1 for modeled blocks; AC-2 |
+| **M0 Docs** ✅ | spec, architecture, roadmap, glossary | Docs approved |
+| **M1 Skeleton** ✅ | QEMU pinned (`qemu.lock`), glue patch, Makefile, CI, `SECURITY.md`, SPDX headers; `ti-am64x` SoC with full memory map of logging stubs; 2× A53 + GICv3 (generic timer at the GTC rate, 200 MHz); MAIN UART0; DDR; MSRAM; minimal TI-SCI model (secure proxy, version, device/clock get/set) so stock K3 drivers probe; `am64x-bare` machine + minimal DT | AC-1 for modeled blocks; AC-2 |
 | **M2 Storage + U-Boot** | MMCSD0/1 (SDHCI), eMMC with boot partitions, interrupt routers, timers, watchdog, GPIO, I2C; U-Boot proper as entry | AC-3, AC-6 (for SD/eMMC) |
-| **M3 A53 SPL** | TI-SCI processor control and security services used by TF-A/OP-TEE; firewalls as needed; entry at `tispl.bin` | AC-4 |
+| **M3 A53 SPL** | GTC model (programmed by TF-A); QEMU's built-in PSCI replaced by TF-A; TI-SCI processor control and security services used by TF-A/OP-TEE; firewalls as needed; entry at `tispl.bin` | AC-4 |
 | **M4 R5 boot chain** | R5FSS0/1 with TCMs and VIM; ROM model with boot-mode pins; X.509 HS-FS parsing + hash check; DDRSS model; OSPI + NOR flash; GP property | AC-5, AC-6 (OSPI) |
 | **M5 Reference-board peripherals** | K3 DMA (BCDMA/PKTDMA, rings, PSI-L); CPSW3G + MDIO; MCAN; SPI; USB; remaining blocks used by `k3-am642-tqma64xxl-mbax4xxl.dts` | Reference BSP boots on `am64x-bare` + board-repo prototype with no unexpected stub access |
 | **M6 Remote cores** | Linux remoteproc/RPMsg on R5F×4 and M4F (mailboxes, spinlocks, IPC) | AC-7 |
