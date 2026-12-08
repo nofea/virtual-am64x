@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Kconfig for the virtual AM64x sources, sourced through QEMU's hw/external hook.
+
+config TI_AM64X
+    bool
+    select ARM_GIC
+    select SD
+    select SERIAL
+    select UNIMP
+
+config AM64X_BARE
+    bool
+    default y
+    depends on AARCH64
+    depends on TCG
+    select TI_AM64X

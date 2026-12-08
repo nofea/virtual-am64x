@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Startup script of the am64x-bare SD rootfs: mounts the kernel filesystems.
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+hostname -F /etc/hostname
+
+echo "vam64x-guest: rootfs ready"

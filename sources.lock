@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+# Pinned third-party sources (doc/spec.md, reference software). Bump each
+# group's values together; builds stop if a download doesn't match its pin.
+
+# Git sources, fetched by scripts/fetch-git.sh <lock> <PREFIX> <dir>.
+QEMU_URL=https://gitlab.com/qemu-project/qemu.git
+QEMU_TAG=v11.1.4
+QEMU_COMMIT=d82d183997549b1c62836a19621dad1cb48fbaf5
+
+UBOOT_URL=https://source.denx.de/u-boot/u-boot.git
+UBOOT_TAG=v2026.07
+UBOOT_COMMIT=ece349ade2973e220f524ce59e59711cc919263f
+
+# Tarballs, fetched by scripts/build-guest.sh.
+LINUX_VERSION=7.3.8
+LINUX_SHA256=92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec
+BUSYBOX_VERSION=1.37.0
+BUSYBOX_SHA256=3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4
