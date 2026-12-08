@@ -11,6 +11,14 @@ UBOOT_URL=https://source.denx.de/u-boot/u-boot.git
 UBOOT_TAG=v2026.07
 UBOOT_COMMIT=ece349ade2973e220f524ce59e59711cc919263f
 
+TFA_URL=https://github.com/ARM-software/arm-trusted-firmware.git
+TFA_TAG=v2.16.0
+TFA_COMMIT=87cc230066271910096e025cf07376dba6c361d8
+
+OPTEE_URL=https://github.com/OP-TEE/optee_os.git
+OPTEE_TAG=4.11.0
+OPTEE_COMMIT=f54190f22611dd5ad5d22546fd4209aa100f56bd
+
 # Tarballs, fetched by scripts/build-guest.sh.
 LINUX_VERSION=7.3.8
 LINUX_SHA256=92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec

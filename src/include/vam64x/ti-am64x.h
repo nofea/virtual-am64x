@@ -13,6 +13,8 @@
  *    TI_AM64X_DDR_BASE. Its size is the board's DDR size.
  *  - "main-uart0-chardev" (chardev): host backend of MAIN UART0.
  *  - "device-type" (string): "hs-fs" (default) or "gp", as reported to software.
+ *  - "boot-mode" (uint16): level of the BOOTMODE[15:0] pins at power-on, as
+ *    latched in CTRLMMR_MAIN_DEVSTAT (AM64x TRM "Boot Mode Pins"); default 0.
  *
  * Buses (after realize):
  *  - ti_am64x_mmc_bus(): SD bus of MMCSD0 (8-bit, eMMC) and MMCSD1 (4-bit, SD).
@@ -29,7 +31,7 @@
 #include "target/arm/cpu-qom.h"
 
 /** Version of this connection-point interface (semantic versioning). */
-#define TI_AM64X_IFACE_VERSION "0.2.0"
+#define TI_AM64X_IFACE_VERSION "0.3.0"
 
 /** QOM type name of the SoC device. */
 #define TYPE_TI_AM64X "ti-am64x"
@@ -39,6 +41,12 @@
 
 /** Number of MMCSD hosts: MMCSD0 (eMMC, 8-bit) and MMCSD1 (SD, 4-bit). */
 #define TI_AM64X_NUM_MMCSD 2
+
+/** On-chip SRAM (MSRAM), where the boot chain runs before DDR (TRM memory map). */
+#define TI_AM64X_MSRAM_BASE 0x70000000ULL
+
+/** Size of MSRAM on an AM6442. */
+#define TI_AM64X_MSRAM_SIZE (2 * MiB)
 
 /** Start of the low DDR window (TRM memory map, DDR0 region). */
 #define TI_AM64X_DDR_BASE 0x80000000ULL

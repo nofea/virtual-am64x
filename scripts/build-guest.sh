@@ -3,8 +3,11 @@
 #
 # Builds the test guest for am64x-bare:
 #  - Image, initramfs.cpio.gz, am64x-bare.dtb: direct kernel boot (AC-2);
-#  - u-boot.bin: U-Boot proper with am64x-bare.dtb as its control devicetree;
-#  - sd.img: bootable SD card (FAT boot partition with extlinux, ext4 BusyBox rootfs) (AC-3).
+#  - u-boot.bin: U-Boot proper with am64x-bare.dtb as its control devicetree (bl33= entry);
+#  - tispl.bin: TF-A (bl31.bin), OP-TEE (tee-raw.bin) and the A53 SPL, packaged by U-Boot's
+#    binman (tispl= entry, AC-4); u-boot.img: U-Boot proper as the A53 SPL loads it;
+#  - sd.img: bootable SD card (FAT boot partition with u-boot.img and extlinux, ext4 BusyBox
+#    rootfs) (AC-3, AC-4).
 #
 # Usage: build-guest.sh <output-dir>
 # Versions and checksums are the pins in sources.lock (doc/spec.md, reference software).
@@ -94,25 +97,56 @@ build_dtb()
         | dtc -I dts -O dtb -p 4096 -o "$out/am64x-bare.dtb" -
 }
 
-# U-Boot proper for K3 A53 cores, controlled by am64x-bare.dtb instead of the EVM devicetrees.
-# Only u-boot-nodtb.bin is built: the packaged TI images (tispl.bin, u-boot.img) need TF-A and
-# OP-TEE, which come with M3.
+# TF-A BL31 for K3 "lite" boards (AM64x), with OP-TEE as its secure payload. It runs as the
+# A53 reset vector (RESET_TO_BL31), as TI's build for AM64x does.
+build_tfa()
+{
+    tfa="$src/tfa"
+
+    "$repo/scripts/fetch-git.sh" "$repo/sources.lock" TFA "$tfa"
+    make -C "$tfa" BUILD_BASE="$out/tfa" ARCH=aarch64 PLAT=k3 TARGET_BOARD=lite SPD=opteed \
+        -j"$jobs" bl31
+    cp "$out/tfa/k3/lite/release/bl31.bin" "$out/bl31.bin"
+}
+
+# OP-TEE OS for AM64x; only the 64-bit TA dev kit, so no 32-bit cross compiler is needed.
+build_optee()
+{
+    optee="$src/optee"
+
+    "$repo/scripts/fetch-git.sh" "$repo/sources.lock" OPTEE "$optee"
+    make -C "$optee" O="$out/optee" PLATFORM=k3-am64x CFG_ARM64_core=y \
+        CROSS_COMPILE64="$CROSS_COMPILE" CFG_USER_TA_TARGETS=ta_arm64 -j"$jobs"
+    cp "$out/optee/core/tee-raw.bin" "$out/tee-raw.bin"
+}
+
+# U-Boot for K3 A53 cores (A53 SPL and U-Boot proper), with am64x-bare.dts as its only control
+# devicetree. The devicetree and its U-Boot additions (bootph tags, binman images) are copied
+# into U-Boot's tree, so binman packages tispl.bin and u-boot.img with TI's own templates.
+# Only the unsigned images are used: signed ones need TIFS image authentication (M4).
 build_uboot()
 {
     uboot="$src/u-boot"
+    config="$out/u-boot/.config"
 
     "$repo/scripts/fetch-git.sh" "$repo/sources.lock" UBOOT "$uboot"
+    cp "$repo/tests/dts/am64x-bare.dts" "$uboot/dts/upstream/src/arm64/ti/k3-am64x-bare.dts"
+    cp "$repo/tests/dts/am64x-bare-u-boot.dtsi" "$uboot/arch/arm/dts/k3-am64x-bare-u-boot.dtsi"
 
     make -C "$uboot" O="$out/u-boot" am64x_evm_a53_defconfig
-
-    # One control devicetree appended to the binary (not a FIT of EVM/SK trees), and no binman
-    # image description, which only TI's packaged images carry.
-    "$uboot/scripts/config" --file "$out/u-boot/.config" \
+    "$uboot/scripts/config" --file "$config" \
+        --set-str DEFAULT_DEVICE_TREE ti/k3-am64x-bare \
+        --set-str OF_LIST ti/k3-am64x-bare \
+        --set-str SPL_OF_LIST ti/k3-am64x-bare \
         --disable MULTI_DTB_FIT \
-        --disable BINMAN_FDT
+        --disable SPL_MULTI_DTB_FIT
     make -C "$uboot" O="$out/u-boot" olddefconfig
-    make -C "$uboot" O="$out/u-boot" -j"$jobs" u-boot-nodtb.bin
-    cat "$out/u-boot/u-boot-nodtb.bin" "$out/am64x-bare.dtb" > "$out/u-boot.bin"
+    make -C "$uboot" O="$out/u-boot" BL31="$out/bl31.bin" TEE="$out/tee-raw.bin" \
+        -j"$jobs"
+
+    cp "$out/u-boot/u-boot.bin" "$out/u-boot.bin"
+    cp "$out/u-boot/tispl.bin_unsigned" "$out/tispl.bin"
+    cp "$out/u-boot/u-boot.img_unsigned" "$out/u-boot.img"
 }
 
 build_busybox()
@@ -155,7 +189,8 @@ build_initramfs()
     (cd "$root" && find . | cpio -o -H newc --quiet) | gzip -9 > "$out/initramfs.cpio.gz"
 }
 
-# FAT boot partition: kernel, devicetree and the extlinux menu that U-Boot's bootflow finds.
+# FAT boot partition: u-boot.img for the A53 SPL; kernel, devicetree and the extlinux menu that
+# U-Boot's bootflow finds.
 # $1: output partition image.
 build_boot_partition()
 {
@@ -164,7 +199,7 @@ build_boot_partition()
     rm -f "$part"
     mkfs.vfat -F 32 -n BOOT -C "$part" $((BOOT_PART_MIB * 1024))
     mmd -i "$part" ::/extlinux
-    mcopy -i "$part" "$out/Image" "$out/am64x-bare.dtb" ::/
+    mcopy -i "$part" "$out/Image" "$out/am64x-bare.dtb" "$out/u-boot.img" ::/
     sed "s/@ROOT_PARTUUID@/$ROOT_PARTUUID/" "$repo/tests/guest/boot/extlinux/extlinux.conf" \
         | mcopy -i "$part" - ::/extlinux/extlinux.conf
 }
@@ -210,6 +245,8 @@ EOF
 
 build_kernel
 build_dtb
+build_tfa
+build_optee
 build_uboot
 build_busybox
 build_initramfs

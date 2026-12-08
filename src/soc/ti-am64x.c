@@ -21,12 +21,16 @@
 #include "target/arm/cpu.h"
 #include "target/arm/cpu-qom.h"
 #include "vam64x/ti-am64x.h"
+#include "ti-k3-ctrl-mmr.h"
+#include "ti-k3-gtc.h"
 #include "ti-k3-mmcsd.h"
+#include "ti-k3-sa2ul.h"
 #include "ti-k3-sproxy.h"
 #include "ti-k3-uart.h"
 #include "ti-tifs.h"
 
-/* Memory map (TRM; k3-am64-main.dtsi). */
+/* Memory map (TRM; k3-am64-main.dtsi; GTC from TF-A plat/ti/common/include/ti_platform_defs.h). */
+#define GTC_BASE 0x00a90000ULL
 #define GICD_BASE 0x01800000ULL
 #define GICR_BASE 0x01840000ULL
 #define MAIN_UART0_BASE 0x02800000ULL
@@ -38,8 +42,8 @@
 #define SPROXY_RT_BASE 0x4a600000ULL
 #define SPROXY_SCFG_BASE 0x4a400000ULL
 #define SEC_MGR_SYS_STATUS_BASE 0x44234100ULL
-#define OC_SRAM_BASE 0x70000000ULL
-#define OC_SRAM_SIZE (2 * MiB)
+#define SA2UL_BASE 0x40900000ULL
+#define SA2UL_TRNG_BASE 0x40910000ULL
 
 /* The catch-all stub covers the whole 32-bit peripheral space below DDR. */
 #define PERIPHERAL_SPACE_SIZE TI_AM64X_DDR_BASE
@@ -58,7 +62,17 @@
 #define STUB_PRIORITY_NAMED -1000
 #define STUB_PRIORITY_CATCH_ALL -2000
 
-/* TI-SCI host of Linux on the A53 (non-secure) and its secure proxy threads (k3-am64-main.dtsi). */
+/*
+ * TI-SCI hosts on the A53 and their secure proxy threads: TF-A (TF-A ti_platform_defs.h,
+ * ti_sci_transport.h, K3_SEC_PROXY_LITE), OP-TEE (OP-TEE plat-k3 platform_config.h), and
+ * U-Boot/Linux in the non-secure world (k3-am64-main.dtsi).
+ */
+#define TISCI_HOST_A53_TFA 10
+#define SPROXY_THREAD_A53_TFA_RX 8
+#define SPROXY_THREAD_A53_TFA_TX 9
+#define TISCI_HOST_A53_OPTEE 11
+#define SPROXY_THREAD_A53_OPTEE_RX 10
+#define SPROXY_THREAD_A53_OPTEE_TX 11
 #define TISCI_HOST_A53_NONSECURE 12
 #define SPROXY_THREAD_A53_NONSECURE_RX 12
 #define SPROXY_THREAD_A53_NONSECURE_TX 13
@@ -67,6 +81,32 @@
 #define TISCI_DEV_MAIN_UART0 146
 #define TISCI_DEV_MMCSD0 57
 #define TISCI_DEV_MMCSD1 58
+
+/* A53 cores as TI-SCI processors and devices; board power device (TF-A lite board_def.h). */
+#define TISCI_PROC_A53_0 32
+#define TISCI_DEV_A53_0 135
+#define TISCI_DEV_BOARD 157
+
+/*
+ * SA2UL firewall: OP-TEE claims region 0 (background) and region 3 (TRNG) (OP-TEE plat-k3
+ * platform_config.h, RNG_TI_SCI_FW_RGN_ID). Regions 0-3 are modeled; the silicon's region
+ * count isn't public (assumed at least 4).
+ */
+#define TISCI_FWL_SA2UL 35
+#define TISCI_FWL_SA2UL_REGIONS 4
+
+/*
+ * WKUP CTRL_MMR0 registers read by TF-A and U-Boot (U-Boot arch/arm/mach-k3/include/mach/
+ * hardware.h, am64_hardware.h): JTAG_ID of an AM64x SR2.0 (variant 1, part 0xbb38, TI's
+ * manufacturer code), JTAG_DEVICE_ID with speed grade K (bits 10:6; other fields 0 - assumed),
+ * and MAIN_DEVSTAT, which latches the BOOTMODE pins at power-on.
+ */
+#define CTRL_MMR0_JTAG_ID 0x14
+#define CTRL_MMR0_JTAG_DEVICE_ID 0x18
+#define CTRL_MMR0_MAIN_DEVSTAT 0x30
+#define JTAG_ID_AM64X_SR2 0x1bb3802f
+#define JTAG_DEVICE_ID_SPEED_K (11u << 6)
+#define NUM_CTRL_MMR0_REGS 3
 
 /*
  * Clock rates aren't listed by TI-SCI; these are the AM64x TRM defaults assumed by the
@@ -89,6 +129,18 @@ static const TiAm64xBlock memory_map[] = {
 
 static const TiTifsHost tifs_hosts[] = {
     {
+        .host_id = TISCI_HOST_A53_TFA,
+        .tx_thread = SPROXY_THREAD_A53_TFA_TX,
+        .rx_thread = SPROXY_THREAD_A53_TFA_RX,
+        .secure = true,
+    },
+    {
+        .host_id = TISCI_HOST_A53_OPTEE,
+        .tx_thread = SPROXY_THREAD_A53_OPTEE_TX,
+        .rx_thread = SPROXY_THREAD_A53_OPTEE_RX,
+        .secure = true,
+    },
+    {
         .host_id = TISCI_HOST_A53_NONSECURE,
         .tx_thread = SPROXY_THREAD_A53_NONSECURE_TX,
         .rx_thread = SPROXY_THREAD_A53_NONSECURE_RX,
@@ -108,6 +160,33 @@ static const TiTifsClock tifs_clocks[] = {
     { .dev_id = TISCI_DEV_MMCSD1, .clk_id = 3, .freq_hz = MMCSD_VBUS_HZ },
     { .dev_id = TISCI_DEV_MMCSD1, .clk_id = 4, .freq_hz = MMCSD_XIN_HZ, .num_parents = 2 },
     { .dev_id = TISCI_DEV_MMCSD1, .clk_id = 5, .freq_hz = MMCSD_XIN_HZ },
+};
+
+static const TiTifsFirewall tifs_firewalls[] = {
+    { .fwl_id = TISCI_FWL_SA2UL, .num_regions = TISCI_FWL_SA2UL_REGIONS },
+};
+
+/** Placement of one control module (CTRL_MMR) block. */
+typedef struct CtrlMmrInstance
+{
+    const char *name;
+    hwaddr base;
+    uint32_t size;
+} CtrlMmrInstance;
+
+/*
+ * Control module blocks whose partitions the A53 SPL unlocks (U-Boot arch/arm/mach-k3/am64x/
+ * am642_init.c ctrl_mmr_unlock(); bases from am64_hardware.h, sizes from the TRM memory map).
+ * CTRL_MMR0 comes first: it carries the fixed registers.
+ */
+#define NUM_CTRL_MMR 4
+#define CTRL_MMR0 0
+
+static const CtrlMmrInstance ctrl_mmr_instances[NUM_CTRL_MMR] = {
+    [CTRL_MMR0] = { "ctrl_mmr0", 0x43000000ULL, 0x20000 },
+    { "mcu_ctrl_mmr0", 0x04500000ULL, 0x20000 },
+    { "padcfg_mmr1", 0x000f0000ULL, 0x8000 },
+    { "mcu_padcfg_mmr1", 0x04080000ULL, 0x8000 },
 };
 
 /** Placement of one MMCSD instance. */
@@ -132,13 +211,20 @@ struct TiAm64xState
 
     ARMCPU a53[TI_AM64X_NUM_A53];
     GICv3State gic;
+    TiK3GtcState gtc;
+    TiK3CtrlMmrState ctrl_mmr[NUM_CTRL_MMR];
     TiK3SproxyState sproxy;
     TiTifsState tifs;
+    TiK3Sa2ulState sa2ul;
     TiK3UartState main_uart0;
     TiK3MmcsdState mmcsd[TI_AM64X_NUM_MMCSD];
     MemoryRegion oc_sram;
 
+    TiTifsProcessor tifs_processors[TI_AM64X_NUM_A53];  /**< A53 cores, filled at realize. */
+    TiK3CtrlMmrReg ctrl_mmr0_regs[NUM_CTRL_MMR0_REGS];  /**< Fixed CTRL_MMR0 values. */
+
     MemoryRegion *ddr;   /**< Link: DDR provided by the board. */
+    uint16_t boot_mode;  /**< Property: BOOTMODE[15:0] pins. */
 };
 
 ARMCPU *ti_am64x_boot_cpu(TiAm64xState *soc)
@@ -198,7 +284,7 @@ static bool realize_a53_cluster(TiAm64xState *s, Error **errp)
         object_property_set_bool(cpu, "has_el2", true, &error_abort);
         object_property_set_bool(cpu, "has_el3", true, &error_abort);
 
-        /* Secondary cores stay off until started through PSCI. */
+        /* Secondary cores stay off until started through PSCI or TI-SCI. */
         object_property_set_bool(cpu, "start-powered-off", i > 0, &error_abort);
 
         if (!qdev_realize(DEVICE(cpu), NULL, errp))
@@ -259,6 +345,9 @@ static bool realize_gic(TiAm64xState *s, Error **errp)
     qdev_prop_set_uint32(gic, "num-cpu", TI_AM64X_NUM_A53);
     qdev_prop_set_uint32(gic, "num-irq", GIC_NUM_SPIS + GIC_INTERNAL);
     qdev_prop_set_array(gic, "redist-region-count", redist_region_count);
+
+    /* GIC-500 with security: TF-A and OP-TEE use secure interrupt groups. */
+    qdev_prop_set_bit(gic, "has-security-extensions", true);
     object_property_set_link(OBJECT(gic), "sysmem", OBJECT(get_system_memory()), &error_abort);
 
     if (!sysbus_realize(SYS_BUS_DEVICE(gic), errp))
@@ -308,8 +397,28 @@ static bool realize_system_firmware(TiAm64xState *s, Error **errp)
     sysbus_mmio_map(sproxy, TI_K3_SPROXY_SCFG, SPROXY_SCFG_BASE);
     sysbus_connect_irq(sproxy, SPROXY_THREAD_A53_NONSECURE_RX, gic_spi(s, SPI_SPROXY_HOST12_RX));
 
-    ti_tifs_configure(&s->tifs, tifs_hosts, ARRAY_SIZE(tifs_hosts), tifs_clocks,
-                      ARRAY_SIZE(tifs_clocks));
+    for (int i = 0; i < TI_AM64X_NUM_A53; i++)
+    {
+        s->tifs_processors[i] = (TiTifsProcessor) {
+            .proc_id = TISCI_PROC_A53_0 + i,
+            .dev_id = TISCI_DEV_A53_0 + i,
+            .mpidr = s->a53[i].mp_affinity,
+        };
+    }
+
+    TiTifsConfig config = {
+        .hosts = tifs_hosts,
+        .num_hosts = ARRAY_SIZE(tifs_hosts),
+        .clocks = tifs_clocks,
+        .num_clocks = ARRAY_SIZE(tifs_clocks),
+        .processors = s->tifs_processors,
+        .num_processors = TI_AM64X_NUM_A53,
+        .firewalls = tifs_firewalls,
+        .num_firewalls = ARRAY_SIZE(tifs_firewalls),
+        .power_off_dev_id = TISCI_DEV_BOARD,
+    };
+
+    ti_tifs_configure(&s->tifs, &config);
     object_property_set_link(OBJECT(&s->tifs), "sproxy", OBJECT(&s->sproxy), &error_abort);
 
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->tifs), errp))
@@ -318,6 +427,49 @@ static bool realize_system_firmware(TiAm64xState *s, Error **errp)
     }
 
     sysbus_mmio_map(SYS_BUS_DEVICE(&s->tifs), 0, SEC_MGR_SYS_STATUS_BASE);
+    return true;
+}
+
+/**
+ * @brief Realizes the GTC and the control modules (lock kicks; JTAG ID and boot-mode status).
+ * @param s SoC.
+ * @param errp Error output.
+ * @return true on success.
+ */
+static bool realize_system_control(TiAm64xState *s, Error **errp)
+{
+    SysBusDevice *gtc = SYS_BUS_DEVICE(&s->gtc);
+
+    qdev_prop_set_uint32(DEVICE(gtc), "clock-hz", GTC_FREQ_HZ);
+
+    if (!sysbus_realize(gtc, errp))
+    {
+        return false;
+    }
+
+    sysbus_mmio_map(gtc, 0, GTC_BASE);
+
+    s->ctrl_mmr0_regs[0] = (TiK3CtrlMmrReg) { CTRL_MMR0_JTAG_ID, JTAG_ID_AM64X_SR2 };
+    s->ctrl_mmr0_regs[1] = (TiK3CtrlMmrReg) { CTRL_MMR0_JTAG_DEVICE_ID, JTAG_DEVICE_ID_SPEED_K };
+    s->ctrl_mmr0_regs[2] = (TiK3CtrlMmrReg) { CTRL_MMR0_MAIN_DEVSTAT, s->boot_mode };
+    ti_k3_ctrl_mmr_configure(&s->ctrl_mmr[CTRL_MMR0], s->ctrl_mmr0_regs, NUM_CTRL_MMR0_REGS);
+
+    for (int i = 0; i < NUM_CTRL_MMR; i++)
+    {
+        const CtrlMmrInstance *instance = &ctrl_mmr_instances[i];
+        SysBusDevice *mmr = SYS_BUS_DEVICE(&s->ctrl_mmr[i]);
+
+        qdev_prop_set_string(DEVICE(mmr), "name", instance->name);
+        qdev_prop_set_uint32(DEVICE(mmr), "size", instance->size);
+
+        if (!sysbus_realize(mmr, errp))
+        {
+            return false;
+        }
+
+        sysbus_mmio_map(mmr, 0, instance->base);
+    }
+
     return true;
 }
 
@@ -338,6 +490,14 @@ static bool realize_peripherals(TiAm64xState *s, Error **errp)
 
     sysbus_mmio_map(uart0, 0, MAIN_UART0_BASE);
     sysbus_connect_irq(uart0, 0, gic_spi(s, SPI_MAIN_UART0));
+
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->sa2ul), errp))
+    {
+        return false;
+    }
+
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->sa2ul), TI_K3_SA2UL_ENGINE, SA2UL_BASE);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->sa2ul), TI_K3_SA2UL_TRNG, SA2UL_TRNG_BASE);
 
     for (int i = 0; i < TI_AM64X_NUM_MMCSD; i++)
     {
@@ -380,12 +540,12 @@ static bool realize_memories(TiAm64xState *s, Error **errp)
         return false;
     }
 
-    if (!memory_region_init_ram(&s->oc_sram, OBJECT(s), "am64x.oc_sram", OC_SRAM_SIZE, errp))
+    if (!memory_region_init_ram(&s->oc_sram, OBJECT(s), "am64x.oc_sram", TI_AM64X_MSRAM_SIZE, errp))
     {
         return false;
     }
 
-    memory_region_add_subregion(get_system_memory(), OC_SRAM_BASE, &s->oc_sram);
+    memory_region_add_subregion(get_system_memory(), TI_AM64X_MSRAM_BASE, &s->oc_sram);
     memory_region_add_subregion(get_system_memory(), TI_AM64X_DDR_BASE, s->ddr);
     return true;
 }
@@ -400,7 +560,8 @@ static void ti_am64x_realize(DeviceState *dev, Error **errp)
     TiAm64xState *s = TI_AM64X(dev);
 
     if (!realize_memories(s, errp) || !realize_a53_cluster(s, errp) || !realize_gic(s, errp) ||
-        !realize_system_firmware(s, errp) || !realize_peripherals(s, errp))
+        !realize_system_control(s, errp) || !realize_system_firmware(s, errp) ||
+        !realize_peripherals(s, errp))
     {
         return;
     }
@@ -424,8 +585,17 @@ static void ti_am64x_init(Object *obj)
     }
 
     object_initialize_child(obj, "gic", &s->gic, gicv3_class_name());
+    object_initialize_child(obj, "gtc", &s->gtc, TYPE_TI_K3_GTC);
+
+    for (int i = 0; i < NUM_CTRL_MMR; i++)
+    {
+        object_initialize_child(obj, ctrl_mmr_instances[i].name, &s->ctrl_mmr[i],
+                                TYPE_TI_K3_CTRL_MMR);
+    }
+
     object_initialize_child(obj, "secure-proxy", &s->sproxy, TYPE_TI_K3_SPROXY);
     object_initialize_child(obj, "tifs", &s->tifs, TYPE_TI_TIFS);
+    object_initialize_child(obj, "sa2ul", &s->sa2ul, TYPE_TI_K3_SA2UL);
     object_initialize_child(obj, "main-uart0", &s->main_uart0, TYPE_TI_K3_UART);
 
     for (int i = 0; i < TI_AM64X_NUM_MMCSD; i++)
@@ -441,6 +611,7 @@ static void ti_am64x_init(Object *obj)
 
 static const Property ti_am64x_properties[] = {
     DEFINE_PROP_LINK("ddr", TiAm64xState, ddr, TYPE_MEMORY_REGION, MemoryRegion *),
+    DEFINE_PROP_UINT16("boot-mode", TiAm64xState, boot_mode, 0),
 };
 
 /**

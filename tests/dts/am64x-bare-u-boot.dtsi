@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MIT
+/*
+ * U-Boot additions to am64x-bare.dts, included by U-Boot's build as
+ * k3-am64x-bare-u-boot.dtsi (scripts/build-guest.sh copies both files into the
+ * U-Boot tree):
+ *  - bootph-all on the nodes the A53 SPL needs (TI-SCI, console, MMC), so they
+ *    stay in the SPL's trimmed devicetree;
+ *  - binman descriptions of tispl.bin and u-boot.img, built from TI's own
+ *    templates (arch/arm/dts/k3-binman.dtsi) with this devicetree in place of
+ *    the EVM/SK ones (arch/arm/dts/k3-am64x-binman.dtsi).
+ *
+ * Only the unsigned images are described: signed images need the R5 boot chain
+ * and TIFS image authentication, which come with M4.
+ */
+
+#include "k3-binman.dtsi"
+
+/ {
+	memory@80000000 {
+		bootph-all;
+	};
+};
+
+&cbass_main {
+	bootph-all;
+};
+
+&secure_proxy_main {
+	bootph-all;
+};
+
+&dmsc {
+	bootph-all;
+};
+
+&k3_pds {
+	bootph-all;
+};
+
+&k3_clks {
+	bootph-all;
+};
+
+&k3_reset {
+	bootph-all;
+};
+
+&main_uart0 {
+	bootph-all;
+};
+
+&sdhci0 {
+	bootph-all;
+};
+
+&sdhci1 {
+	bootph-all;
+};
+
+&binman {
+	ti-spl_unsigned {
+		insert-template = <&ti_spl_unsigned_template>;
+
+		fit {
+			images {
+				dm {
+					blob-ext {
+						filename = "/dev/null";
+					};
+				};
+
+				fdt-0 {
+					description = "k3-am64x-bare";
+					type = "flat_dt";
+					arch = "arm";
+					compression = "none";
+					blob {
+						filename = "spl/u-boot-spl.dtb";
+					};
+				};
+			};
+
+			configurations {
+				default = "conf-0";
+
+				conf-0 {
+					description = "k3-am64x-bare";
+					firmware = "atf";
+					loadables = "tee", "dm", "spl";
+					fdt = "fdt-0";
+				};
+			};
+		};
+	};
+
+	u-boot_unsigned {
+		insert-template = <&u_boot_unsigned_template>;
+
+		fit {
+			images {
+				uboot {
+					description = "U-Boot for am64x-bare";
+				};
+
+				fdt-0 {
+					description = "k3-am64x-bare";
+					type = "flat_dt";
+					arch = "arm";
+					compression = "none";
+					blob {
+						filename = "u-boot.dtb";
+					};
+					hash {
+						algo = "crc32";
+					};
+				};
+			};
+
+			configurations {
+				default = "conf-0";
+
+				conf-0 {
+					description = "k3-am64x-bare";
+					firmware = "uboot";
+					loadables = "uboot";
+					fdt = "fdt-0";
+				};
+			};
+		};
+	};
+};

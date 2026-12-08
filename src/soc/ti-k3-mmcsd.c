@@ -472,7 +472,8 @@ static uint64_t run_adma2(TiK3MmcsdState *s, uint64_t length, bool to_memory, bo
 
         uint16_t attributes = lduw_le_p(&descriptor[0]);
         uint32_t data_length = lduw_le_p(&descriptor[2]);
-        uint64_t data_address = address_64 ? ldq_le_p(&descriptor[4]) : ldl_le_p(&descriptor[4]);
+        uint64_t data_address = address_64 ? ldq_le_p(&descriptor[4])
+                                           : (uint32_t)ldl_le_p(&descriptor[4]);
 
         if (data_length == 0)
         {

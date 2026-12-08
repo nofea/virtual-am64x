@@ -62,6 +62,19 @@ class Qtest:
         self._process.wait(timeout=TIMEOUT_S)
         self._dir.cleanup()
 
+    def has_exited(self, timeout_s):
+        """Tell whether QEMU ends on its own, as after a guest power-off.
+
+        @param timeout_s Seconds to wait.
+        @return True if the process ended within the time.
+        """
+        try:
+            self._process.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            return False
+
+        return True
+
     def log(self):
         """Return QEMU's log (unimplemented accesses and guest errors) so far.
 

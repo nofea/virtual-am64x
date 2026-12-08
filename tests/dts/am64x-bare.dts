@@ -36,6 +36,19 @@
 		reg = <0x00 0x80000000 0x00 0x40000000>;
 	};
 
+	/* OP-TEE's memory, as in the reference board (k3-am642-tqma64xxl.dtsi). */
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		secure_ddr: optee@9e800000 {
+			reg = <0x00 0x9e800000 0x00 0x01800000>;
+			alignment = <0x1000>;
+			no-map;
+		};
+	};
+
 	cpus {
 		#address-cells = <1>;
 		#size-cells = <0>;
