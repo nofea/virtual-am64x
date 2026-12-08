@@ -1,6 +1,6 @@
 # Glossary: virtual-am64x
 
-Last updated: 2026-12-07
+Last updated: 2026-12-08 (M3)
 
 | Term | Meaning |
 | --- | --- |
@@ -26,10 +26,20 @@ Last updated: 2026-12-07
 | Auto-CMD12 / Auto-CMD23 | SDHCI features where the host itself sends STOP_TRANSMISSION after, or SET_BLOCK_COUNT before, a multi-block transfer |
 | CQHCI | Command Queueing Host Controller Interface, the eMMC command queue engine next to the SDHCI registers (not modeled) |
 | eMMC boot partitions | Two small hardware partitions (boot0, boot1) of an eMMC, separate from the user area; the ROM can boot from them |
-| BL33 | The non-secure payload TF-A starts after itself, normally U-Boot proper |
+| BL31 | TF-A's runtime firmware at EL3 (secure monitor, PSCI); on K3 it is the A53 reset vector |
+| BL32 | The secure payload TF-A starts before BL33: OP-TEE |
+| BL33 | The non-secure payload TF-A starts after itself: on K3 the A53 SPL, otherwise U-Boot proper |
+| PSCI | Arm Power State Coordination Interface: the SMC calls an OS uses to start, stop and reset cores and the system; TF-A implements it with TI-SCI processor and device messages |
+| FIT | Flattened Image Tree: U-Boot's image format, a devicetree listing images (data, load address, OS) and configurations |
+| binman | U-Boot's image packager; builds `tispl.bin` and `u-boot.img` from a description in the devicetree |
+| Secure header | 4-byte prefix (checksum, reserved) of TI-SCI messages from secure hosts such as TF-A and OP-TEE |
+| SA2UL | Security accelerator ultra-lite: crypto engines and the EIP-76D true random number generator OP-TEE uses |
+| HUK / DKEK | Hardware unique key OP-TEE derives its storage keys from; on K3, TIFS derives it (DKEK) from a label and context |
+| Firewall region | Address range with per-privilege access rules, owned and programmed through TI-SCI (recorded, not enforced, in this model) |
+| CTRL_MMR | Control module register blocks (IDs, boot-mode status DEVSTAT, pin mux), locked per 16 KiB partition until kick values are written |
 | extlinux | Boot menu format (`extlinux/extlinux.conf`) that U-Boot's bootflow finds on a partition |
 | PARTUUID | Identifier of a disk partition (for MBR: disk ID plus partition number), used to name the root filesystem independently of the device |
-| GTC | Global Time Counter feeding the Arm generic timer |
+| GTC | Global Timebase Counter: the system counter feeding the A53 generic timers; the R5 SPL enables it and records its rate in CNTFID0 before starting the A53s |
 | BCDMA / PKTDMA | Block-copy and packet DMA engines of K3 |
 | PSI-L | Packet Streaming Interface Link connecting peripherals to DMA |
 | Ring accelerator | Hardware queues used by K3 DMA |

@@ -1,24 +1,21 @@
 # SPDX-License-Identifier: MIT
-"""Register-level tests of the secure proxy and the TIFS model (TI-SCI over thread 13/12)."""
+"""Register-level tests of the secure proxy and the TIFS model, as the non-secure A53 host.
+
+TI-SCI over threads 13/12; the secure hosts are tested in test_tifs_secure.py.
+"""
 
 import struct
 
 from vam64x_qtest import Qtest
+from vam64x_tisci import (FLAG_RESP_ACK, NONSECURE_A53, SPROXY_RT, SPROXY_SCFG,
+                          THREAD_STRIDE)
 
-SPROXY_DATA = 0x4D000000
-SPROXY_RT = 0x4A600000
-SPROXY_SCFG = 0x4A400000
 SYS_STATUS = 0x44234100
-THREAD_STRIDE = 0x1000
-MSG_WORDS = 15
-TX_THREAD = 13
-RX_THREAD = 12
-HOST_ID = 12
+TX_THREAD = NONSECURE_A53.tx_thread
+RX_THREAD = NONSECURE_A53.rx_thread
+HOST_ID = NONSECURE_A53.host_id
 SPI_SPROXY_RX = 34
 GIC = "/machine/soc/gic"
-
-FLAG_ACK_ON_PROCESSED = 1 << 1
-FLAG_RESP_ACK = 1 << 1
 
 MSG_VERSION = 0x0002
 MSG_SET_DEVICE_STATE = 0x0200
@@ -37,43 +34,10 @@ MMCSD0_CLK_XIN = 1
 SYS_STATUS_HS_FS = 0x0A0A
 SYS_STATUS_GP = 0x0003
 
-
-def send(qtest, msg_type, payload=b"", seq=1, host=HOST_ID):
-    """Write one TI-SCI request into the host's transmit thread.
-
-    @param qtest Qtest client.
-    @param msg_type TI-SCI message type.
-    @param payload Bytes after the header.
-    @param seq Sequence number.
-    @param host Host ID in the header.
-    """
-    message = struct.pack("<HBBI", msg_type, host, seq, FLAG_ACK_ON_PROCESSED) + payload
-    message = message.ljust(MSG_WORDS * 4, b"\0")
-
-    for index, (word,) in enumerate(struct.iter_unpack("<I", message)):
-        qtest.writel(SPROXY_DATA + TX_THREAD * THREAD_STRIDE + 4 + index * 4, word)
-
-
-def pending(qtest):
-    """Return how many responses wait in the host's receive thread.
-
-    @param qtest Qtest client.
-    @return Message count.
-    """
-    return qtest.readl(SPROXY_RT + RX_THREAD * THREAD_STRIDE) & 0xFF
-
-
-def receive(qtest):
-    """Read one response from the host's receive thread.
-
-    @param qtest Qtest client.
-    @return (type, host, seq, flags, payload) of the response.
-    """
-    words = [qtest.readl(SPROXY_DATA + RX_THREAD * THREAD_STRIDE + 4 + i * 4)
-             for i in range(MSG_WORDS)]
-    message = struct.pack(f"<{MSG_WORDS}I", *words)
-    msg_type, host, seq, flags = struct.unpack_from("<HBBI", message)
-    return msg_type, host, seq, flags, message[8:]
+# Linux's host (12) on threads 13/12, without the secure header.
+send = NONSECURE_A53.send
+pending = NONSECURE_A53.pending
+receive = NONSECURE_A53.receive
 
 
 def test_thread_directions(qtest):

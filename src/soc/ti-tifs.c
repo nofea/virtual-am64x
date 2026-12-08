@@ -2,26 +2,20 @@
 
 /**
  * @file
- * @brief TIFS behaviour model: answers TI-SCI requests arriving over the secure proxy.
+ * @brief TIFS behaviour model: TI-SCI transport, dispatch, system, device and clock messages.
  *
- * Message layouts are the packed little-endian structures of the TI-SCI
- * protocol (public TI-SCI documentation; Linux drivers/firmware/ti_sci.h).
- * Field offsets below are byte offsets from the start of the message.
+ * Message layouts: see ti-tifs-msg.h. Processor control is in ti-tifs-proc.c,
+ * firewalls and keys in ti-tifs-security.c.
  */
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/bswap.h"
+#include "qemu/timer.h"
 #include "qapi/error.h"
 #include "hw/core/qdev-properties.h"
 #include "system/runstate.h"
-#include "ti-tifs.h"
-
-/* Header: u16 type, u8 host, u8 seq, u32 flags. */
-#define HDR_SIZE 8
-#define HDR_TYPE 0
-#define HDR_HOST 2
-#define HDR_FLAGS 4
+#include "ti-tifs-msg.h"
 
 #define FLAG_REQ_ACK_ON_RECEIVED (1u << 0)
 #define FLAG_REQ_ACK_ON_PROCESSED (1u << 1)
@@ -41,7 +35,21 @@
 #define MSG_SET_DEVICE_STATE 0x0200
 #define MSG_GET_DEVICE_STATE 0x0201
 #define MSG_SET_DEVICE_RESETS 0x0202
+#define MSG_FWL_SET 0x9000
+#define MSG_FWL_GET 0x9001
+#define MSG_FWL_CHANGE_OWNER 0x9002
+#define MSG_SA2UL_GET_DKEK 0x9029
+#define MSG_READ_SWREV 0x9033
+#define MSG_READ_KEYCNT_KEYREV 0x9034
+#define MSG_PROC_REQUEST 0xc000
+#define MSG_PROC_RELEASE 0xc001
+#define MSG_PROC_HANDOVER 0xc005
+#define MSG_SET_PROC_BOOT_CONFIG 0xc100
+#define MSG_SET_PROC_BOOT_CTRL 0xc101
+#define MSG_GET_PROC_BOOT_STATUS 0xc400
+#define MSG_WAIT_PROC_BOOT_STATUS 0xc401
 
+#define DEVICE_SW_STATE_AUTO_OFF 0
 #define DEVICE_SW_STATE_ON 2
 #define DEVICE_HW_STATE_OFF 0
 #define DEVICE_HW_STATE_ON 1
@@ -69,28 +77,12 @@
 #define ABI_MAJOR 3
 #define ABI_MINOR 1
 
-/** Response under construction. */
-typedef struct Reply
-{
-    uint8_t buf[TI_K3_SPROXY_MSG_SIZE];  /**< Response bytes, header first. */
-    size_t len;                          /**< Bytes used, at least HDR_SIZE. */
-    bool ack;                            /**< false sends a NAK. */
-} Reply;
-
-/**
- * @brief Handles one request type.
- * @param s TIFS model.
- * @param req Request bytes, TI_K3_SPROXY_MSG_SIZE long.
- * @param reply Response to fill; starts as an empty ACK.
- */
-typedef void (*RequestHandler)(TiTifsState *s, const uint8_t *req, Reply *reply);
-
 /** Entry of the request dispatch table. */
 typedef struct RequestType
 {
     uint16_t type;            /**< TI-SCI message type. */
     const char *name;         /**< Name for logs. */
-    RequestHandler handle;    /**< Handler. */
+    TifsRequestHandler handle;  /**< Handler. */
 } RequestType;
 
 /** A device type the model can report. */
@@ -106,52 +98,19 @@ static const DeviceType device_types[] = {
 };
 
 /**
- * @brief Appends a byte to a reply.
- * @param reply Reply.
- * @param value Byte to append.
- */
-static void put_u8(Reply *reply, uint8_t value)
-{
-    reply->buf[reply->len] = value;
-    reply->len += 1;
-}
-
-/**
- * @brief Appends a little-endian 32-bit value to a reply.
- * @param reply Reply.
- * @param value Value to append.
- */
-static void put_u32(Reply *reply, uint32_t value)
-{
-    stl_le_p(&reply->buf[reply->len], value);
-    reply->len += 4;
-}
-
-/**
- * @brief Appends a little-endian 64-bit value to a reply.
- * @param reply Reply.
- * @param value Value to append.
- */
-static void put_u64(Reply *reply, uint64_t value)
-{
-    stq_le_p(&reply->buf[reply->len], value);
-    reply->len += 8;
-}
-
-/**
  * @brief Reads a clock index, following the 8-bit/32-bit extension rule.
- * @param req Request bytes.
+ * @param msg Request bytes.
  * @param id8_offset Offset of the 8-bit clock index.
  * @param id32_offset Offset of the 32-bit clock index.
  * @return Clock index.
  */
-static uint32_t clock_id_at(const uint8_t *req, size_t id8_offset, size_t id32_offset)
+static uint32_t clock_id_at(const uint8_t *msg, size_t id8_offset, size_t id32_offset)
 {
-    uint8_t id8 = req[id8_offset];
+    uint8_t id8 = msg[id8_offset];
 
     if (id8 == CLOCK_ID_EXTENDED)
     {
-        return ldl_le_p(&req[id32_offset]);
+        return ldl_le_p(&msg[id32_offset]);
     }
 
     return id8;
@@ -166,7 +125,7 @@ static uint32_t clock_id_at(const uint8_t *req, size_t id8_offset, size_t id32_o
  */
 static TiTifsClock *find_clock(TiTifsState *s, uint32_t dev_id, uint32_t clk_id)
 {
-    for (size_t i = 0; i < s->num_clocks; i++)
+    for (size_t i = 0; i < s->config.num_clocks; i++)
     {
         if (s->clocks[i].dev_id == dev_id && s->clocks[i].clk_id == clk_id)
         {
@@ -181,10 +140,10 @@ static TiTifsClock *find_clock(TiTifsState *s, uint32_t dev_id, uint32_t clk_id)
 /**
  * @brief TI_SCI_MSG_VERSION: reports the firmware identity and ABI.
  * @param s TIFS model.
- * @param req Request bytes.
+ * @param req Request.
  * @param reply Response.
  */
-static void handle_version(TiTifsState *s, const uint8_t *req, Reply *reply)
+static void handle_version(TiTifsState *s, const TifsRequest *req, TifsReply *reply)
 {
     char description[32] = FIRMWARE_DESCRIPTION;
 
@@ -192,42 +151,46 @@ static void handle_version(TiTifsState *s, const uint8_t *req, Reply *reply)
     reply->len += sizeof(description);
     stw_le_p(&reply->buf[reply->len], FIRMWARE_REVISION);
     reply->len += 2;
-    put_u8(reply, ABI_MAJOR);
-    put_u8(reply, ABI_MINOR);
+    tifs_put_u8(reply, ABI_MAJOR);
+    tifs_put_u8(reply, ABI_MINOR);
 }
 
 /**
  * @brief TI_SCI_MSG_QUERY_FW_CAPS: reports generic capabilities only (no low-power modes).
  * @param s TIFS model.
- * @param req Request bytes.
+ * @param req Request.
  * @param reply Response.
  */
-static void handle_query_fw_caps(TiTifsState *s, const uint8_t *req, Reply *reply)
+static void handle_query_fw_caps(TiTifsState *s, const TifsRequest *req, TifsReply *reply)
 {
-    put_u64(reply, CAPS_GENERIC);
+    tifs_put_u64(reply, CAPS_GENERIC);
 }
 
 /**
  * @brief TI_SCI_MSG_SYS_RESET: resets the whole SoC.
  * @param s TIFS model.
- * @param req Request bytes.
+ * @param req Request.
  * @param reply Response.
  */
-static void handle_sys_reset(TiTifsState *s, const uint8_t *req, Reply *reply)
+static void handle_sys_reset(TiTifsState *s, const TifsRequest *req, TifsReply *reply)
 {
     qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
 }
 
 /**
  * @brief TI_SCI_MSG_SET_DEVICE_STATE: u32 id @8, u8 state @16.
+ *
+ * Switching a processor's device on or off starts or stops its core; releasing
+ * the board's power device (the SoC's power_off_dev_id) powers the system off.
  * @param s TIFS model.
- * @param req Request bytes.
+ * @param req Request.
  * @param reply Response.
  */
-static void handle_set_device_state(TiTifsState *s, const uint8_t *req, Reply *reply)
+static void handle_set_device_state(TiTifsState *s, const TifsRequest *req, TifsReply *reply)
 {
-    uint32_t id = ldl_le_p(&req[8]);
-    uint8_t state = req[16];
+    const uint8_t *msg = req->msg;
+    uint32_t id = ldl_le_p(&msg[8]);
+    uint8_t state = msg[16];
 
     if (id >= TI_TIFS_NUM_DEVICES || state > DEVICE_SW_STATE_ON)
     {
@@ -236,17 +199,24 @@ static void handle_set_device_state(TiTifsState *s, const uint8_t *req, Reply *r
     }
 
     s->device_state[id] = state;
+    ti_tifs_proc_device_changed(s, id, state == DEVICE_SW_STATE_ON);
+
+    if (id == s->config.power_off_dev_id && state == DEVICE_SW_STATE_AUTO_OFF)
+    {
+        qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
+    }
 }
 
 /**
  * @brief TI_SCI_MSG_GET_DEVICE_STATE: u32 id @8; replies context loss, resets and states.
  * @param s TIFS model.
- * @param req Request bytes.
+ * @param req Request.
  * @param reply Response.
  */
-static void handle_get_device_state(TiTifsState *s, const uint8_t *req, Reply *reply)
+static void handle_get_device_state(TiTifsState *s, const TifsRequest *req, TifsReply *reply)
 {
-    uint32_t id = ldl_le_p(&req[8]);
+    const uint8_t *msg = req->msg;
+    uint32_t id = ldl_le_p(&msg[8]);
 
     if (id >= TI_TIFS_NUM_DEVICES)
     {
@@ -256,50 +226,52 @@ static void handle_get_device_state(TiTifsState *s, const uint8_t *req, Reply *r
 
     uint8_t programmed = s->device_state[id];
 
-    put_u32(reply, 0);
-    put_u32(reply, 0);
-    put_u8(reply, programmed);
-    put_u8(reply, programmed == DEVICE_SW_STATE_ON ? DEVICE_HW_STATE_ON : DEVICE_HW_STATE_OFF);
+    tifs_put_u32(reply, 0);
+    tifs_put_u32(reply, 0);
+    tifs_put_u8(reply, programmed);
+    tifs_put_u8(reply, programmed == DEVICE_SW_STATE_ON ? DEVICE_HW_STATE_ON : DEVICE_HW_STATE_OFF);
 }
 
 /**
  * @brief TI_SCI_MSG_SET_DEVICE_RESETS: accepted; device resets have no modeled effect yet.
  * @param s TIFS model.
- * @param req Request bytes.
+ * @param req Request.
  * @param reply Response.
  */
-static void handle_set_device_resets(TiTifsState *s, const uint8_t *req, Reply *reply)
+static void handle_set_device_resets(TiTifsState *s, const TifsRequest *req, TifsReply *reply)
 {
 }
 
 /**
  * @brief TI_SCI_MSG_SET_CLOCK_STATE: u32 dev @8, u8 clk @12, u8 state @13, u32 clk @14.
  * @param s TIFS model.
- * @param req Request bytes.
+ * @param req Request.
  * @param reply Response.
  */
-static void handle_set_clock_state(TiTifsState *s, const uint8_t *req, Reply *reply)
+static void handle_set_clock_state(TiTifsState *s, const TifsRequest *req, TifsReply *reply)
 {
-    TiTifsClock *clock = find_clock(s, ldl_le_p(&req[8]), clock_id_at(req, 12, 14));
+    const uint8_t *msg = req->msg;
+    TiTifsClock *clock = find_clock(s, ldl_le_p(&msg[8]), clock_id_at(msg, 12, 14));
 
-    if (clock == NULL || req[13] > CLOCK_SW_STATE_REQ)
+    if (clock == NULL || msg[13] > CLOCK_SW_STATE_REQ)
     {
         reply->ack = false;
         return;
     }
 
-    clock->state = req[13];
+    clock->state = msg[13];
 }
 
 /**
  * @brief TI_SCI_MSG_GET_CLOCK_STATE: u32 dev @8, u8 clk @12, u32 clk @13.
  * @param s TIFS model.
- * @param req Request bytes.
+ * @param req Request.
  * @param reply Response.
  */
-static void handle_get_clock_state(TiTifsState *s, const uint8_t *req, Reply *reply)
+static void handle_get_clock_state(TiTifsState *s, const TifsRequest *req, TifsReply *reply)
 {
-    TiTifsClock *clock = find_clock(s, ldl_le_p(&req[8]), clock_id_at(req, 12, 13));
+    const uint8_t *msg = req->msg;
+    TiTifsClock *clock = find_clock(s, ldl_le_p(&msg[8]), clock_id_at(msg, 12, 13));
 
     if (clock == NULL)
     {
@@ -307,8 +279,8 @@ static void handle_get_clock_state(TiTifsState *s, const uint8_t *req, Reply *re
         return;
     }
 
-    put_u8(reply, clock->state);
-    put_u8(reply, CLOCK_HW_STATE_READY);
+    tifs_put_u8(reply, clock->state);
+    tifs_put_u8(reply, CLOCK_HW_STATE_READY);
 }
 
 /**
@@ -316,12 +288,13 @@ static void handle_get_clock_state(TiTifsState *s, const uint8_t *req, Reply *re
  *
  * A clock that isn't muxed reports its single fixed parent.
  * @param s TIFS model.
- * @param req Request bytes.
+ * @param req Request.
  * @param reply Response.
  */
-static void handle_get_num_clock_parents(TiTifsState *s, const uint8_t *req, Reply *reply)
+static void handle_get_num_clock_parents(TiTifsState *s, const TifsRequest *req, TifsReply *reply)
 {
-    TiTifsClock *clock = find_clock(s, ldl_le_p(&req[8]), clock_id_at(req, 12, 13));
+    const uint8_t *msg = req->msg;
+    TiTifsClock *clock = find_clock(s, ldl_le_p(&msg[8]), clock_id_at(msg, 12, 13));
 
     if (clock == NULL)
     {
@@ -331,19 +304,20 @@ static void handle_get_num_clock_parents(TiTifsState *s, const uint8_t *req, Rep
 
     uint8_t num_parents = MAX(clock->num_parents, 1);
 
-    put_u8(reply, num_parents);
-    put_u32(reply, num_parents);
+    tifs_put_u8(reply, num_parents);
+    tifs_put_u32(reply, num_parents);
 }
 
 /**
  * @brief TI_SCI_MSG_GET_CLOCK_PARENT: u32 dev @8, u8 clk @12, u32 clk @13 (muxed clocks only).
  * @param s TIFS model.
- * @param req Request bytes.
+ * @param req Request.
  * @param reply Response.
  */
-static void handle_get_clock_parent(TiTifsState *s, const uint8_t *req, Reply *reply)
+static void handle_get_clock_parent(TiTifsState *s, const TifsRequest *req, TifsReply *reply)
 {
-    TiTifsClock *clock = find_clock(s, ldl_le_p(&req[8]), clock_id_at(req, 12, 13));
+    const uint8_t *msg = req->msg;
+    TiTifsClock *clock = find_clock(s, ldl_le_p(&msg[8]), clock_id_at(msg, 12, 13));
 
     if (clock == NULL || clock->num_parents == 0)
     {
@@ -351,21 +325,22 @@ static void handle_get_clock_parent(TiTifsState *s, const uint8_t *req, Reply *r
         return;
     }
 
-    put_u8(reply, MIN(clock->parent, CLOCK_ID_EXTENDED));
-    put_u32(reply, clock->parent);
+    tifs_put_u8(reply, MIN(clock->parent, CLOCK_ID_EXTENDED));
+    tifs_put_u32(reply, clock->parent);
 }
 
 /**
  * @brief TI_SCI_MSG_SET_CLOCK_PARENT: u32 dev @8, u8 clk @12, u8 parent @13, u32 clk @14,
  *        u32 parent @18. Only one of the clock's own parent options is accepted.
  * @param s TIFS model.
- * @param req Request bytes.
+ * @param req Request.
  * @param reply Response.
  */
-static void handle_set_clock_parent(TiTifsState *s, const uint8_t *req, Reply *reply)
+static void handle_set_clock_parent(TiTifsState *s, const TifsRequest *req, TifsReply *reply)
 {
-    TiTifsClock *clock = find_clock(s, ldl_le_p(&req[8]), clock_id_at(req, 12, 14));
-    uint32_t parent = clock_id_at(req, 13, 18);
+    const uint8_t *msg = req->msg;
+    TiTifsClock *clock = find_clock(s, ldl_le_p(&msg[8]), clock_id_at(msg, 12, 14));
+    uint32_t parent = clock_id_at(msg, 13, 18);
 
     if (clock == NULL || parent <= clock->clk_id || parent > clock->clk_id + clock->num_parents)
     {
@@ -381,12 +356,13 @@ static void handle_set_clock_parent(TiTifsState *s, const uint8_t *req, Reply *r
  *
  * Any rate inside [min, max] is accepted exactly, as no PLL constraints are modeled.
  * @param s TIFS model.
- * @param req Request bytes.
+ * @param req Request.
  * @param reply Response.
  */
-static void handle_set_clock_freq(TiTifsState *s, const uint8_t *req, Reply *reply)
+static void handle_set_clock_freq(TiTifsState *s, const TifsRequest *req, TifsReply *reply)
 {
-    TiTifsClock *clock = find_clock(s, ldl_le_p(&req[8]), clock_id_at(req, 36, 37));
+    const uint8_t *msg = req->msg;
+    TiTifsClock *clock = find_clock(s, ldl_le_p(&msg[8]), clock_id_at(msg, 36, 37));
 
     if (clock == NULL)
     {
@@ -394,35 +370,38 @@ static void handle_set_clock_freq(TiTifsState *s, const uint8_t *req, Reply *rep
         return;
     }
 
-    clock->freq_hz = ldq_le_p(&req[20]);
+    clock->freq_hz = ldq_le_p(&msg[20]);
 }
 
 /**
  * @brief TI_SCI_MSG_QUERY_CLOCK_FREQ: same layout as set; replies the rate set would pick.
  * @param s TIFS model.
- * @param req Request bytes.
+ * @param req Request.
  * @param reply Response.
  */
-static void handle_query_clock_freq(TiTifsState *s, const uint8_t *req, Reply *reply)
+static void handle_query_clock_freq(TiTifsState *s, const TifsRequest *req, TifsReply *reply)
 {
-    if (find_clock(s, ldl_le_p(&req[8]), clock_id_at(req, 36, 37)) == NULL)
+    const uint8_t *msg = req->msg;
+
+    if (find_clock(s, ldl_le_p(&msg[8]), clock_id_at(msg, 36, 37)) == NULL)
     {
         reply->ack = false;
         return;
     }
 
-    put_u64(reply, ldq_le_p(&req[20]));
+    tifs_put_u64(reply, ldq_le_p(&msg[20]));
 }
 
 /**
  * @brief TI_SCI_MSG_GET_CLOCK_FREQ: u32 dev @8, u8 clk @12, u32 clk @13.
  * @param s TIFS model.
- * @param req Request bytes.
+ * @param req Request.
  * @param reply Response.
  */
-static void handle_get_clock_freq(TiTifsState *s, const uint8_t *req, Reply *reply)
+static void handle_get_clock_freq(TiTifsState *s, const TifsRequest *req, TifsReply *reply)
 {
-    TiTifsClock *clock = find_clock(s, ldl_le_p(&req[8]), clock_id_at(req, 12, 13));
+    const uint8_t *msg = req->msg;
+    TiTifsClock *clock = find_clock(s, ldl_le_p(&msg[8]), clock_id_at(msg, 12, 13));
 
     if (clock == NULL)
     {
@@ -430,7 +409,7 @@ static void handle_get_clock_freq(TiTifsState *s, const uint8_t *req, Reply *rep
         return;
     }
 
-    put_u64(reply, clock->freq_hz);
+    tifs_put_u64(reply, clock->freq_hz);
 }
 
 static const RequestType request_types[] = {
@@ -448,6 +427,19 @@ static const RequestType request_types[] = {
     { MSG_SET_DEVICE_STATE, "SET_DEVICE_STATE", handle_set_device_state },
     { MSG_GET_DEVICE_STATE, "GET_DEVICE_STATE", handle_get_device_state },
     { MSG_SET_DEVICE_RESETS, "SET_DEVICE_RESETS", handle_set_device_resets },
+    { MSG_FWL_SET, "FWL_SET", ti_tifs_handle_fwl_set },
+    { MSG_FWL_GET, "FWL_GET", ti_tifs_handle_fwl_get },
+    { MSG_FWL_CHANGE_OWNER, "FWL_CHANGE_OWNER", ti_tifs_handle_fwl_change_owner },
+    { MSG_SA2UL_GET_DKEK, "SA2UL_GET_DKEK", ti_tifs_handle_sa2ul_get_dkek },
+    { MSG_READ_SWREV, "READ_SWREV", ti_tifs_handle_read_swrev },
+    { MSG_READ_KEYCNT_KEYREV, "READ_KEYCNT_KEYREV", ti_tifs_handle_read_keycnt_keyrev },
+    { MSG_PROC_REQUEST, "PROC_REQUEST", ti_tifs_handle_proc_request },
+    { MSG_PROC_RELEASE, "PROC_RELEASE", ti_tifs_handle_proc_release },
+    { MSG_PROC_HANDOVER, "PROC_HANDOVER", ti_tifs_handle_proc_handover },
+    { MSG_SET_PROC_BOOT_CONFIG, "SET_PROC_BOOT_CONFIG", ti_tifs_handle_set_proc_boot_config },
+    { MSG_SET_PROC_BOOT_CTRL, "SET_PROC_BOOT_CTRL", ti_tifs_handle_set_proc_boot_ctrl },
+    { MSG_GET_PROC_BOOT_STATUS, "GET_PROC_BOOT_STATUS", ti_tifs_handle_get_proc_boot_status },
+    { MSG_WAIT_PROC_BOOT_STATUS, "WAIT_PROC_BOOT_STATUS", ti_tifs_handle_wait_proc_boot_status },
 };
 
 /**
@@ -476,27 +468,94 @@ static const RequestType *find_request_type(uint16_t type)
  */
 static const TiTifsHost *find_host_by_tx_thread(TiTifsState *s, unsigned thread)
 {
-    for (size_t i = 0; i < s->num_hosts; i++)
+    for (size_t i = 0; i < s->config.num_hosts; i++)
     {
-        if (s->hosts[i].tx_thread == thread)
+        if (s->config.hosts[i].tx_thread == thread)
         {
-            return &s->hosts[i];
+            return &s->config.hosts[i];
         }
     }
 
     return NULL;
 }
 
+bool ti_tifs_is_host(TiTifsState *s, unsigned host_id)
+{
+    for (size_t i = 0; i < s->config.num_hosts; i++)
+    {
+        if (s->config.hosts[i].host_id == host_id)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * @brief Runs the handler of a request and fills in the response header.
+ * @param s TIFS model.
+ * @param host Sending host.
+ * @param thread Thread the request arrived on, for messages.
+ * @param msg Request bytes from the TI-SCI header on, TI_K3_SPROXY_MSG_SIZE long.
+ * @param reply Output: the response, header first.
+ * @return true if the host asked for a response.
+ */
+static bool handle_request(TiTifsState *s, const TiTifsHost *host, unsigned thread,
+                           const uint8_t *msg, TifsReply *reply)
+{
+    uint16_t type = lduw_le_p(&msg[TIFS_HDR_TYPE]);
+    uint32_t flags = ldl_le_p(&msg[TIFS_HDR_FLAGS]);
+    const RequestType *request = find_request_type(type);
+    TifsRequest req = { .msg = msg, .host_id = host->host_id };
+
+    *reply = (TifsReply) { .len = TIFS_HDR_SIZE, .ack = true };
+
+    if (msg[TIFS_HDR_HOST] != host->host_id)
+    {
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: host %u sent on thread %u of host %u\n",
+                      TYPE_TI_TIFS, msg[TIFS_HDR_HOST], thread, host->host_id);
+        reply->ack = false;
+    }
+    else if (request == NULL)
+    {
+        qemu_log_mask(LOG_UNIMP, "%s: unsupported TI-SCI message 0x%04x\n", TYPE_TI_TIFS, type);
+        reply->ack = false;
+    }
+    else
+    {
+        request->handle(s, &req, reply);
+    }
+
+    /* The response header echoes type, host and sequence; only the flags change. */
+    memcpy(reply->buf, msg, TIFS_HDR_FLAGS);
+    stl_le_p(&reply->buf[TIFS_HDR_FLAGS], reply->ack ? FLAG_RESP_ACK : 0);
+
+    if (!reply->ack)
+    {
+        reply->len = TIFS_HDR_SIZE;
+    }
+
+    return (flags & (FLAG_REQ_ACK_ON_RECEIVED | FLAG_REQ_ACK_ON_PROCESSED)) != 0;
+}
+
 /**
  * @brief Processes one request from the secure proxy and posts the response.
+ *
+ * Secure hosts' messages carry the secure header first: it is removed before
+ * the request is handled and put back in front of the response.
  * @param opaque TIFS model.
  * @param thread Thread the request arrived on.
- * @param req Request bytes, TI_K3_SPROXY_MSG_SIZE long.
+ * @param raw Message bytes as sent, TI_K3_SPROXY_MSG_SIZE long.
  */
-static void ti_tifs_receive(void *opaque, unsigned thread, const uint8_t *req)
+static void ti_tifs_receive(void *opaque, unsigned thread, const uint8_t *raw)
 {
     TiTifsState *s = opaque;
     const TiTifsHost *host = find_host_by_tx_thread(s, thread);
+    size_t prefix = 0;
+    uint8_t msg[TI_K3_SPROXY_MSG_SIZE] = { 0 };
+    uint8_t out[TI_K3_SPROXY_MSG_SIZE] = { 0 };
+    TifsReply reply;
 
     if (host == NULL)
     {
@@ -505,42 +564,17 @@ static void ti_tifs_receive(void *opaque, unsigned thread, const uint8_t *req)
         return;
     }
 
-    uint16_t type = lduw_le_p(&req[HDR_TYPE]);
-    uint32_t flags = ldl_le_p(&req[HDR_FLAGS]);
-    const RequestType *request = find_request_type(type);
-    Reply reply = { .len = HDR_SIZE, .ack = true };
+    prefix = host->secure ? TIFS_SECURE_HDR_SIZE : 0;
+    memcpy(msg, raw + prefix, TI_K3_SPROXY_MSG_SIZE - prefix);
 
-    if (req[HDR_HOST] != host->host_id)
-    {
-        qemu_log_mask(LOG_GUEST_ERROR, "%s: host %u sent on thread %u of host %u\n",
-                      TYPE_TI_TIFS, req[HDR_HOST], thread, host->host_id);
-        reply.ack = false;
-    }
-    else if (request == NULL)
-    {
-        qemu_log_mask(LOG_UNIMP, "%s: unsupported TI-SCI message 0x%04x\n", TYPE_TI_TIFS, type);
-        reply.ack = false;
-    }
-    else
-    {
-        request->handle(s, req, &reply);
-    }
-
-    if ((flags & (FLAG_REQ_ACK_ON_RECEIVED | FLAG_REQ_ACK_ON_PROCESSED)) == 0)
+    if (!handle_request(s, host, thread, msg, &reply))
     {
         return;
     }
 
-    /* The response header echoes type, host and sequence; only the flags change. */
-    memcpy(reply.buf, req, HDR_FLAGS);
-    stl_le_p(&reply.buf[HDR_FLAGS], reply.ack ? FLAG_RESP_ACK : 0);
+    memcpy(out + prefix, reply.buf, reply.len);
 
-    if (!reply.ack)
-    {
-        reply.len = HDR_SIZE;
-    }
-
-    if (!ti_k3_sproxy_post(s->sproxy, host->rx_thread, reply.buf, reply.len))
+    if (!ti_k3_sproxy_post(s->sproxy, host->rx_thread, out, prefix + reply.len))
     {
         qemu_log_mask(LOG_GUEST_ERROR, "%s: host %u response queue full, response dropped\n",
                       TYPE_TI_TIFS, host->host_id);
@@ -601,18 +635,14 @@ static bool find_device_type(const char *name, uint32_t *sys_status)
     return false;
 }
 
-void ti_tifs_configure(TiTifsState *tifs, const TiTifsHost *hosts, size_t num_hosts,
-                       const TiTifsClock *clocks, size_t num_clocks)
+void ti_tifs_configure(TiTifsState *tifs, const TiTifsConfig *config)
 {
-    tifs->hosts = hosts;
-    tifs->num_hosts = num_hosts;
-    tifs->clock_defaults = clocks;
-    tifs->num_clocks = num_clocks;
+    tifs->config = *config;
 }
 
 /**
- * @brief Checks the device type, connects to the secure proxy, assigns host threads and
- *        creates the SYS_STATUS register.
+ * @brief Checks the device type, connects to the secure proxy, assigns host threads,
+ *        allocates clock, processor and firewall state and creates the SYS_STATUS register.
  * @param dev TIFS model.
  * @param errp Error output.
  */
@@ -642,29 +672,46 @@ static void ti_tifs_realize(DeviceState *dev, Error **errp)
                           "tifs.sys-status", TI_TIFS_SYS_STATUS_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->sys_status_mmio);
 
-    s->clocks = g_new(TiTifsClock, s->num_clocks);
+    s->clocks = g_new(TiTifsClock, s->config.num_clocks);
+    s->processors = g_new(TiTifsProcessorState, s->config.num_processors);
+    s->power_down_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ti_tifs_proc_power_down_poll, s);
+    s->firewall_regions = g_new(TiTifsFirewallRegion *, s->config.num_firewalls);
+
+    for (size_t i = 0; i < s->config.num_firewalls; i++)
+    {
+        s->firewall_regions[i] = g_new(TiTifsFirewallRegion, s->config.firewalls[i].num_regions);
+    }
+
     ti_k3_sproxy_set_handler(s->sproxy, ti_tifs_receive, s);
 
-    for (size_t i = 0; i < s->num_hosts; i++)
+    for (size_t i = 0; i < s->config.num_hosts; i++)
     {
-        ti_k3_sproxy_set_to_host(s->sproxy, s->hosts[i].rx_thread);
+        ti_k3_sproxy_set_to_host(s->sproxy, s->config.hosts[i].rx_thread);
     }
 }
 
 /**
- * @brief Frees the clock state.
+ * @brief Frees the clock, processor and firewall state.
  * @param dev TIFS model.
  */
 static void ti_tifs_unrealize(DeviceState *dev)
 {
     TiTifsState *s = TI_TIFS(dev);
 
-    g_free(s->clocks);
-    s->clocks = NULL;
+    for (size_t i = 0; i < s->config.num_firewalls; i++)
+    {
+        g_free(s->firewall_regions[i]);
+    }
+
+    g_clear_pointer(&s->firewall_regions, g_free);
+    g_clear_pointer(&s->power_down_timer, timer_free);
+    g_clear_pointer(&s->processors, g_free);
+    g_clear_pointer(&s->clocks, g_free);
 }
 
 /**
- * @brief Returns all devices to auto-off and all clocks to their defaults (muxes on their first parent).
+ * @brief Returns all devices to auto-off, all clocks to their defaults (muxes on their first
+ *        parent), processors to unowned and firewall regions to the firmware.
  * @param obj TIFS model.
  * @param type Reset type.
  */
@@ -673,9 +720,11 @@ static void ti_tifs_reset_hold(Object *obj, ResetType type)
     TiTifsState *s = TI_TIFS(obj);
 
     memset(s->device_state, 0, sizeof(s->device_state));
-    memcpy(s->clocks, s->clock_defaults, s->num_clocks * sizeof(*s->clocks));
+    memcpy(s->clocks, s->config.clocks, s->config.num_clocks * sizeof(*s->clocks));
+    ti_tifs_proc_reset(s);
+    ti_tifs_security_reset(s);
 
-    for (size_t i = 0; i < s->num_clocks; i++)
+    for (size_t i = 0; i < s->config.num_clocks; i++)
     {
         TiTifsClock *clock = &s->clocks[i];
 

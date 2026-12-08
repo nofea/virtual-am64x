@@ -15,10 +15,22 @@ SHELL_PROMPT = r"~ # "
 EMMC_SLOT = 0
 SD_SLOT = 1
 
+# BOOTMODE pins: primary boot from the SD card (MMCSD1) or the eMMC (MMCSD0)
+# (U-Boot arch/arm/mach-k3/include/mach/am64_hardware.h, am64x/boot.c).
+BOOT_MODE_SD = 0x0240
+BOOT_MODE_EMMC = 0x0048
+
 # Stub accesses that reference software makes to registers left unmodeled on purpose.
 EXPECTED_UNMODELED_ACCESSES = (
     # Linux sdhci_am654 reads the CQHCI version; the command queueing engine isn't modeled.
     re.compile(r"sdhci[01]\.0: unimplemented device read  \(size 4, offset 0x200\)"),
+    # The A53 SPL's board file (stock EVM, board/ti/am64x/evm.c spl_board_init()) sets the
+    # USB0 PHY core voltage in CTRLMMR_USB0_PHY_CTRL; USB isn't modeled.
+    re.compile(r"ctrl_mmr0: unimplemented register (read|write) \(offset 0x4008"),
+    # The A53 SPL's libfdt is built assuming a valid devicetree (ASSUME_VALID_DTB): when
+    # fdtdec_setup_memory_banksize() walks past the last memory node, fdt_next_tag() reads the
+    # word at address 0 through a NULL pointer. Harmless; happens twice per SPL run.
+    re.compile(r"am64x-peripheral-space: unimplemented device read  \(size 4, offset 0x00000000\)"),
 )
 
 
@@ -139,6 +151,19 @@ class Guest:
         self._process.kill()
         self._process.wait()
 
+    def has_exited(self, timeout_s):
+        """Tell whether QEMU ends on its own, as after a guest power-off.
+
+        @param timeout_s Seconds to wait.
+        @return True if the process ended within the time.
+        """
+        try:
+            self._process.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            return False
+
+        return True
+
     def unexpected_unmodeled_accesses(self):
         """Return the stub accesses that aren't listed as expected.
 
@@ -167,6 +192,25 @@ def uboot_machine(guest_dir):
     @return Machine option.
     """
     return f"am64x-bare,bl33={guest_dir / 'u-boot.bin'}"
+
+
+def tispl_machine(guest_dir, boot_mode):
+    """Return the machine option that starts the A53 cluster from tispl.bin, as the R5 SPL does.
+
+    @param guest_dir Directory with tispl.bin.
+    @param boot_mode BOOT_MODE_SD or BOOT_MODE_EMMC: where the A53 SPL finds u-boot.img.
+    @return Machine option.
+    """
+    return f"am64x-bare,tispl={guest_dir / 'tispl.bin'},boot-mode={boot_mode}"
+
+
+def device_type(name):
+    """Return the QEMU arguments that select the SoC's device type.
+
+    @param name "hs-fs" or "gp".
+    @return Argument list.
+    """
+    return ["-global", f"ti-am64x.device-type={name}"]
 
 
 def log_in(console, timeout_s):

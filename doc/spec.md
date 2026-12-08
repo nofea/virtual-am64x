@@ -1,6 +1,6 @@
 # Specification: virtual-am64x
 
-Status: Approved · Last updated: 2026-12-07 (M2)
+Status: Approved · Last updated: 2026-12-08 (M3)
 
 This is the project-wide specification. It says *what* the virtual AM64x must do and how we know it
 does it. *How* it is built lives in [architecture.md](architecture.md), *when* in
@@ -85,8 +85,8 @@ Pins live in `sources.lock`.
 | --- | --- | --- |
 | Primary BSP | TQ `meta-tq` (Yocto scarthgap), machine `tqma64xxl-mbax4xxl` | TBD at M2, first boot from media (latest seen: `scarthgap.TQ.ARM.BSP.0011`) |
 | Secondary | Mainline Linux (test guest, `scripts/build-guest.sh`) | v7.3.8 |
-| Secondary | Mainline U-Boot (test guest, `am64x_evm_a53_defconfig` + `am64x-bare.dtb`) | v2026.07 (ece349ad…) |
-| Secondary | Mainline TF-A, OP-TEE | TBD at M3 (latest stable tags) |
+| Secondary | Mainline U-Boot (test guest, `am64x_evm_a53_defconfig` with `am64x-bare.dts` in its tree; A53 SPL, `tispl.bin`, `u-boot.img`) | v2026.07 (ece349ad…) |
+| Secondary | Mainline TF-A (`k3`, `lite` board), OP-TEE (`k3-am64x`) | TF-A v2.16.0 (87cc2300…), OP-TEE 4.11.0 (f54190f2…) |
 | Test rootfs | BusyBox (static initramfs) | 1.37.0 |
 | Emulator base | QEMU (fetched into `qemu/`) | v11.1.4 (d82d1839…) |
 | Hardware reference | AM64x Technical Reference Manual (SPRUIM2), AM64x datasheet, TI-SCI documentation | Revision recorded at M1 |
